@@ -1,0 +1,18 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN groupadd -g 10001 qsim && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin qsim
+
+WORKDIR /app
+COPY --chown=10001:10001 server/ /app/server/
+COPY --chown=10001:10001 web/ /app/web/
+
+USER 10001:10001
+EXPOSE 18765
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18765/health', timeout=3).read()"]
+
+CMD ["python3", "-u", "/app/server/relay_server.py"]

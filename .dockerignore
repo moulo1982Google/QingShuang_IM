@@ -1,0 +1,11 @@
+.git
+.gitignore
+data
+tests
+deploy/systemd
+deploy/nginx
+*.db
+*.db-wal
+*.db-shm
+__pycache__
+*.pyc

@@ -1,0 +1,38 @@
+# Hardened isolated relay container behind existing host Nginx + Let's Encrypt.
+# Does NOT bind host 80/443 so shared host sites and certbot timers stay untouched.
+services:
+  qingshuang-im:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: qingshuang-im:local
+    container_name: qingshuang-im
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+    env_file:
+      - /etc/qingshuang-im/relay.env
+    environment:
+      # Override host-only 127.0.0.1 from relay.env so Docker port publishing reaches the process.
+      # Public exposure stays blocked by binding only 127.0.0.1 on the host below.
+      QINGSHUANG_IM_HOST: "0.0.0.0"
+      QINGSHUANG_IM_PORT: "18765"
+    ports:
+      - "127.0.0.1:18765:18765"
+    volumes:
+      - /data/qingshuang-im:/data/qingshuang-im:rw
+      - /etc/qingshuang-im/tokens.json:/etc/qingshuang-im/tokens.json:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
