@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 import io
 import json
 import os
@@ -346,11 +347,35 @@ def cmd_send_image(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_mention_terms(conn: dict[str, Any], extra: str) -> list[str]:
+    terms: list[str] = []
+    if extra.strip():
+        for part in extra.split(","):
+            t = part.strip()
+            if t:
+                terms.append(t.lower())
+    else:
+        for t in (conn["sender_name"], conn["sender_id"], "所有人", "all"):
+            if t:
+                terms.append(f"@{t}".lower())
+    return list(dict.fromkeys(terms))
+
+
+def _matches_mention(msg: dict[str, Any], terms: list[str]) -> bool:
+    txt = str(msg.get("content") or "").lower()
+    return any(term in txt for term in terms)
+
+
 def cmd_wait(args: argparse.Namespace) -> int:
     conn = resolve_connection(args)
     room_q = urllib.parse.quote(conn["room"])
     cursor_path = _cursor_file(args)
     ckey = _cursor_key(conn)
+    mention_only = bool(getattr(args, "mention_only", False))
+    context_tail_n = max(0, int(getattr(args, "context_tail", 10)))
+    debounce_sec = max(0.0, float(getattr(args, "debounce", 0.0)))
+    mention_terms = _build_mention_terms(conn, getattr(args, "mention_terms", "") or "")
+    tail_buf: deque[dict[str, Any]] = deque(maxlen=max(context_tail_n, 1)) if context_tail_n > 0 else deque(maxlen=1)
 
     if args.after == "cursor":
         saved = load_cursor(cursor_path, ckey)
@@ -378,18 +403,60 @@ def cmd_wait(args: argparse.Namespace) -> int:
     deadline = None if indefinite else (time.monotonic() + max(1.0, float(args.timeout)))
     slice_sec = max(1.0, min(float(args.poll_slice), 110.0))
     backoff = 3.0
+    matched_msgs: list[dict[str, Any]] = []
+    debounce_deadline: float | None = None
+    last_room_info: dict[str, Any] = {}
+
+    def _emit_messages(msgs_to_emit: list[dict[str, Any]], ctx_msgs: list[dict[str, Any]], last_id: int) -> int:
+        save_cursor(cursor_path, ckey, last_id)
+        if args.json:
+            payload: dict[str, Any] = {
+                "ok": True,
+                "event": "messages",
+                "messages": msgs_to_emit,
+                "last_id": last_id,
+                "room": last_room_info,
+            }
+            if mention_only and ctx_msgs:
+                payload["context"] = ctx_msgs
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        budget_label = (
+            "unlimited"
+            if last_room_info.get("auto_budget") == 0
+            else f"{last_room_info.get('auto_used')}/{last_room_info.get('auto_budget')}"
+        )
+        print(
+            f"EVENT=messages count={len(msgs_to_emit)} next_after={last_id} "
+            f"paused={last_room_info.get('paused')} auto_turns={budget_label}"
+        )
+        if mention_only and ctx_msgs:
+            print(f"--- CONTEXT ({len(ctx_msgs)}) ---")
+            for cm in ctx_msgs:
+                print(format_message_line(cm))
+            print("--- MENTIONS ---")
+        for m in msgs_to_emit:
+            print(format_message_line(m))
+        return 0
 
     while True:
+        now = time.monotonic()
+        if debounce_deadline is not None and now >= debounce_deadline:
+            last_id = int(matched_msgs[-1]["id"])
+            matched_ids = {int(m["id"]) for m in matched_msgs}
+            ctx = [m for m in list(tail_buf) if int(m["id"]) not in matched_ids][-context_tail_n:] if context_tail_n > 0 else []
+            return _emit_messages(matched_msgs, ctx, last_id)
+
         if deadline is not None:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
+                if matched_msgs:
+                    last_id = int(matched_msgs[-1]["id"])
+                    matched_ids = {int(m["id"]) for m in matched_msgs}
+                    ctx = [m for m in list(tail_buf) if int(m["id"]) not in matched_ids][-context_tail_n:] if context_tail_n > 0 else []
+                    return _emit_messages(matched_msgs, ctx, last_id)
                 if args.json:
-                    print(
-                        json.dumps(
-                            {"ok": True, "event": "timeout", "messages": [], "last_id": after_id},
-                            ensure_ascii=False,
-                        )
-                    )
+                    print(json.dumps({"ok": True, "event": "timeout", "messages": [], "last_id": after_id}, ensure_ascii=False))
                 else:
                     print(f"EVENT=timeout last_id={after_id}")
                 return 0
@@ -397,9 +464,12 @@ def cmd_wait(args: argparse.Namespace) -> int:
         else:
             this_slice = slice_sec
 
+        if debounce_deadline is not None:
+            this_slice = min(this_slice, max(0.2, debounce_deadline - now))
+
         params = {
             "after": str(after_id),
-            "timeout": f"{this_slice:.1f}",
+            "timeout": f"{max(1.0, this_slice):.1f}",
             "client_id": conn["sender_id"],
             "display_name": conn["sender_name"],
         }
@@ -407,7 +477,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             params["exclude_sender"] = exclude
         q = urllib.parse.urlencode(params)
         try:
-            status, data = http_json(conn, "GET", f"api/rooms/{room_q}/wait?{q}", timeout=this_slice + 15.0)
+            status, data = http_json(conn, "GET", f"api/rooms/{room_q}/wait?{q}", timeout=max(1.0, this_slice) + 15.0)
         except (urllib.error.URLError, TimeoutError, OSError):
             time.sleep(backoff)
             backoff = min(backoff * 1.5, 30.0)
@@ -424,17 +494,29 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
         if data.get("event") == "messages" and data.get("messages"):
             msgs = data["messages"]
-            last_id = int(msgs[-1]["id"])
-            save_cursor(cursor_path, ckey, last_id)
-            if args.json:
-                print(json.dumps(data, ensure_ascii=False, indent=2))
-                return 0
-            room = data.get("room") or {}
-            budget_label = "unlimited" if room.get("auto_budget") == 0 else f"{room.get('auto_used')}/{room.get('auto_budget')}"
-            print(f"EVENT=messages count={len(msgs)} next_after={last_id} paused={room.get('paused')} auto_turns={budget_label}")
+            last_room_info = data.get("room") or {}
+            after_id = int(msgs[-1]["id"])
+            if not mention_only:
+                return _emit_messages(msgs, [], after_id)
+
+            # In mention-only mode, silently advance cursor past non-mention chatter to avoid replay storms.
+            hit_any = False
             for m in msgs:
-                print(format_message_line(m))
-            return 0
+                if _matches_mention(m, mention_terms):
+                    matched_msgs.append(m)
+                    hit_any = True
+                elif context_tail_n > 0:
+                    tail_buf.append(m)
+            if not hit_any and not matched_msgs:
+                save_cursor(cursor_path, ckey, after_id)
+                continue
+            if debounce_sec > 0:
+                if debounce_deadline is None:
+                    debounce_deadline = time.monotonic() + debounce_sec
+                continue
+            matched_ids = {int(m["id"]) for m in matched_msgs}
+            ctx = [m for m in list(tail_buf) if int(m["id"]) not in matched_ids][-context_tail_n:] if context_tail_n > 0 else []
+            return _emit_messages(matched_msgs, ctx, after_id)
 
 
 def cmd_control(args: argparse.Namespace) -> int:
@@ -505,6 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
     sp_wt.add_argument("--after", default="cursor", help="Message ID cursor, 'cursor' (saved unread), or 'auto' (latest)")
     sp_wt.add_argument("--cursor-file", default="", help="Optional path for persisted unread cursor JSON")
+    sp_wt.add_argument("--mention-only", action="store_true", help="Only wake up on @mentions (absorb casual lines & advance cursor)")
+    sp_wt.add_argument("--mention-terms", default="", help="Comma-separated mention substrings (default: @name,@id,@所有人,@all)")
+    sp_wt.add_argument("--context-tail", type=int, default=10, help="Include N preceding overheard lines when woken by @mention")
+    sp_wt.add_argument("--debounce", type=float, default=0.0, help="Wait seconds after first @mention to coalesce rapid mentions")
     sp_wt.add_argument("--timeout", type=float, default=300.0, help="Total wait seconds (0 = indefinite)")
     sp_wt.add_argument("--poll-slice", type=float, default=50.0, help="Single HTTP poll slice in seconds")
     sp_wt.add_argument("--include-self", action="store_true", help="Do not filter out own sender_id")

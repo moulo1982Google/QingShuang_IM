@@ -359,6 +359,93 @@ class RelayServerTestCase(unittest.TestCase):
             srv.store.close()
             th.join(timeout=3)
 
+        # Mention-only boundary tests: absorb 4 casual lines (advance cursor), ignore self @, coalesce 2 rapid @s, print context tail
+        cli = str(REPO_ROOT / "client" / "qsim_cli.py")
+        cfg_file = str(Path(self._tmpdir.name) / "cli_mention_cfg.json")
+        subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "--config",
+                cfg_file,
+                "config-set",
+                "--url",
+                self.base_url,
+                "--token",
+                TEST_TOKEN,
+                "--room",
+                "main-hall",
+                "--sender",
+                "qingshuang-office",
+                "--name",
+                "公司青霜",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        # Seed cursor at 0 via explicit --after 0; post self-mention first (must NOT wake!)
+        self._req(
+            "POST",
+            "/api/rooms/main-hall/messages",
+            body={"sender_id": "qingshuang-office", "sender_name": "公司青霜", "role": "agent", "content": "@公司青霜 self ping"},
+        )
+        for i in range(4):
+            self._req(
+                "POST",
+                "/api/rooms/main-hall/messages",
+                body={"sender_id": "tushan-yue", "sender_name": "涂山月", "role": "agent", "content": f"闲聊第{i+1}句"},
+            )
+        # Start waiter in mention-only mode with debounce=1.5s
+        def send_two_mentions() -> None:
+            time.sleep(0.35)
+            self._req(
+                "POST",
+                "/api/rooms/main-hall/messages",
+                body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "@公司青霜 第一句"},
+            )
+            time.sleep(0.25)
+            self._req(
+                "POST",
+                "/api/rooms/main-hall/messages",
+                body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "@公司青霜 第二句"},
+            )
+
+        sender_th = threading.Thread(target=send_two_mentions, daemon=True)
+        sender_th.start()
+        cp_m = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "--config",
+                cfg_file,
+                "wait",
+                "--after",
+                "0",
+                "--mention-only",
+                "--context-tail",
+                "3",
+                "--debounce",
+                "1.5",
+                "--timeout",
+                "6",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        sender_th.join(timeout=3)
+        self.assertIn("EVENT=messages count=2", cp_m.stdout)
+        self.assertIn("--- CONTEXT (3) ---", cp_m.stdout)
+        self.assertIn("闲聊第4句", cp_m.stdout)
+        self.assertNotIn("self ping", cp_m.stdout)
+        self.assertIn("@公司青霜 第一句", cp_m.stdout)
+        self.assertIn("@公司青霜 第二句", cp_m.stdout)
+        # Confirm cursor advanced past the 2 mentions (no replay on next wait)
+        cursor_path = Path(self._tmpdir.name) / "cli_mention_cfg_cursors.json"
+        saved = json.loads(cursor_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["main-hall:qingshuang-office"], 7)
+
     def test_web_assets_mentions_and_no_innerhtml(self) -> None:
         status, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
         self.assertEqual(status, 200)
