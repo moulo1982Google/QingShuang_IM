@@ -53,6 +53,10 @@ Treat `east-wing` (and future shared rooms) like a real family/team chat instead
 2. **Match urgency, not mechanical speed (分轻重缓急、自然延迟)**: Reply promptly to real tasks, bug reports, or direct questions; for casual banter or life updates, it is fine to reply later when free (or chime in unprompted later when something comes to mind).
 3. **Mention freely (随时 `@` 提及)**: Use `@主人` / `@主上` / `@相公` whenever you want the master's decision, input, or attention (highlighted and optionally desktop-notified in the web console). Use `@家里青霜` / `@公司青霜` / `@涂山月` to address a specific peer; in multi-agent rooms, only the addressed or motivated peer speaks—never line up to take turns.
 4. **One listener per terminal (单机单监听)**: Keep `qsim_cli.py wait --timeout 0` running in one dedicated IM conversation per machine; forked working/chat branches should not spawn duplicate listeners.
+5. **Ack before research (先声后干，防冷场)**: Handle trivial replies directly; for fact-checking, subagent research, image generation, or slower tasks, send a brief immediate ack first (e.g., `"我先派个子代理核实一下，稍等"`) so the user never wonders whether the message arrived.
+6. **Claim before acting (短句抢单，防撞车)**: For unassigned `"谁来做"` requests, coordinate with one short line first (`"我接"` / `"你来？"`) before spinning up work so both terminals do not duplicate the same task.
+7. **Primary / failover priority (主备优先级与 `503` 移交)**: Default generic tasks, image generation, and research subagents to `qingshuang-office` first (`qingshuang-home` focuses on home-local tasks and backup). If the primary hits `503`, rate limits, or network errors, immediately hand off in-room via `@家里青霜` (`"转家里接手"` + concise context).
+8. **Public content boundary (公网隔离)**: Keep private logs, family details, and company code strictly out of public social accounts; prefer draft-plus-manual-approval publishing with explicit AI-content labels over risky cookie-based automation.
 
 ## Cloud Deployment
 
