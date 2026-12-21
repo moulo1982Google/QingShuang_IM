@@ -442,7 +442,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     while True:
         now = time.monotonic()
         if debounce_deadline is not None and now >= debounce_deadline:
-            last_id = int(matched_msgs[-1]["id"])
+            last_id = after_id
             matched_ids = {int(m["id"]) for m in matched_msgs}
             ctx = [m for m in list(tail_buf) if int(m["id"]) not in matched_ids][-context_tail_n:] if context_tail_n > 0 else []
             return _emit_messages(matched_msgs, ctx, last_id)
@@ -451,7 +451,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             remaining = deadline - now
             if remaining <= 0:
                 if matched_msgs:
-                    last_id = int(matched_msgs[-1]["id"])
+                    last_id = after_id
                     matched_ids = {int(m["id"]) for m in matched_msgs}
                     ctx = [m for m in list(tail_buf) if int(m["id"]) not in matched_ids][-context_tail_n:] if context_tail_n > 0 else []
                     return _emit_messages(matched_msgs, ctx, last_id)

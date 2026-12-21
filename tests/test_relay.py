@@ -409,6 +409,13 @@ class RelayServerTestCase(unittest.TestCase):
                 "/api/rooms/main-hall/messages",
                 body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "@公司青霜 第二句"},
             )
+            time.sleep(0.2)
+            # Trailing casual message inside debounce window must still advance next_after/cursor
+            self._req(
+                "POST",
+                "/api/rooms/main-hall/messages",
+                body={"sender_id": "tushan-yue", "sender_name": "涂山月", "role": "agent", "content": "防抖窗口里的尾随闲聊"},
+            )
 
         sender_th = threading.Thread(target=send_two_mentions, daemon=True)
         sender_th.start()
@@ -441,10 +448,10 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertNotIn("self ping", cp_m.stdout)
         self.assertIn("@公司青霜 第一句", cp_m.stdout)
         self.assertIn("@公司青霜 第二句", cp_m.stdout)
-        # Confirm cursor advanced past the 2 mentions (no replay on next wait)
+        # Confirm cursor advanced past the 2 mentions AND the trailing casual line (no replay)
         cursor_path = Path(self._tmpdir.name) / "cli_mention_cfg_cursors.json"
         saved = json.loads(cursor_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["main-hall:qingshuang-office"], 7)
+        self.assertEqual(saved["main-hall:qingshuang-office"], 8)
 
     def test_web_assets_mentions_and_no_innerhtml(self) -> None:
         status, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
