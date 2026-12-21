@@ -48,6 +48,8 @@
     mentionMenu: document.getElementById("mention-menu"),
     btnAttach: document.getElementById("btn-attach"),
     imageInput: document.getElementById("image-input"),
+    btnCamera: document.getElementById("btn-camera"),
+    cameraInput: document.getElementById("camera-input"),
     msgInput: document.getElementById("msg-input"),
     btnSend: document.getElementById("btn-send"),
     lightbox: document.getElementById("lightbox"),
@@ -733,6 +735,13 @@
     els.imageInput.addEventListener("change", () => {
       queueImageFiles(els.imageInput.files);
       els.imageInput.value = "";
+    });
+  }
+  if (els.btnCamera && els.cameraInput) {
+    els.btnCamera.addEventListener("click", () => els.cameraInput.click());
+    els.cameraInput.addEventListener("change", () => {
+      queueImageFiles(els.cameraInput.files);
+      els.cameraInput.value = "";
     });
   }
 

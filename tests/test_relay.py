@@ -585,6 +585,8 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertIn("manifest.webmanifest", idx_html)
         self.assertIn("viewport-fit=cover", idx_html)
         self.assertIn('id="mention-menu"', idx_html)
+        self.assertIn('id="camera-input"', idx_html)
+        self.assertIn('capture="environment"', idx_html)
 
         st_man, hdrs_man, raw_man = self._req("GET", "/assets/manifest.webmanifest", auth=False)
         self.assertEqual(st_man, 200)
@@ -604,6 +606,7 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertIn("copyText", js_text)
         self.assertIn("updateMentionMenu", js_text)
         self.assertIn("insertMention", js_text)
+        self.assertIn("btnCamera", js_text)
 
         st_css, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
         self.assertEqual(st_css, 200)
