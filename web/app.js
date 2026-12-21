@@ -322,6 +322,33 @@
     }
   }
 
+  async function copyText(text) {
+    const raw = String(text || "");
+    if (!raw) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(raw);
+        return true;
+      }
+    } catch {
+      // Fallback below.
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = raw;
+      ta.setAttribute("readonly", "readonly");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
   function appendMessages(messages, reset) {
     const nearBottom =
       els.timeline.scrollHeight - els.timeline.scrollTop - els.timeline.clientHeight < 120;
@@ -366,6 +393,24 @@
       time.textContent = `#${msg.id} · ${formatTime(msg.created_at)}`;
 
       meta.append(sender, time);
+      if (msg.content) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "msg-copy";
+        copyBtn.textContent = "复制";
+        copyBtn.title = "复制消息内容";
+        copyBtn.addEventListener("click", async () => {
+          const ok = await copyText(msg.content);
+          if (!ok) return;
+          copyBtn.textContent = "已复制";
+          copyBtn.classList.add("copied");
+          window.setTimeout(() => {
+            copyBtn.textContent = "复制";
+            copyBtn.classList.remove("copied");
+          }, 1400);
+        });
+        meta.appendChild(copyBtn);
+      }
 
       const bubble = document.createElement("div");
       bubble.className = "msg-bubble";

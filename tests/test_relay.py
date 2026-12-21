@@ -554,6 +554,173 @@ class RelayServerTestCase(unittest.TestCase):
         )
         self.assertIn("SENT id=2", cp.stdout)
 
+    def test_default_auto_budget_unlimited(self) -> None:
+        st, _, raw = self._req("GET", "/api/rooms/east-wing/state")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["room"]["auto_budget"], 0)
+
+    def test_login_rate_limit_429(self) -> None:
+        hdrs = {"X-Real-IP": "203.0.113.9"}
+        for _ in range(relay_server.LOGIN_MAX_FAILURES):
+            st, _, _ = self._req("POST", "/api/auth/login", body={"token": "bad"}, headers=hdrs, auth=False)
+            self.assertEqual(st, 401)
+        st, resp_hdrs, raw = self._req("POST", "/api/auth/login", body={"token": "bad"}, headers=hdrs, auth=False)
+        self.assertEqual(st, 429)
+        self.assertEqual(json.loads(raw)["error"], "rate_limited")
+        self.assertIn("Retry-After", resp_hdrs)
+        # Different client IP must not be blocked
+        st_other, _, _ = self._req(
+            "POST",
+            "/api/auth/login",
+            body={"token": TEST_TOKEN},
+            headers={"X-Real-IP": "203.0.113.10"},
+            auth=False,
+        )
+        self.assertEqual(st_other, 200)
+
+    def test_pwa_assets_and_copy_button(self) -> None:
+        st_idx, _, raw_idx = self._req("GET", "/", auth=False)
+        self.assertEqual(st_idx, 200)
+        idx_html = raw_idx.decode("utf-8")
+        self.assertIn("manifest.webmanifest", idx_html)
+        self.assertIn("viewport-fit=cover", idx_html)
+
+        st_man, hdrs_man, raw_man = self._req("GET", "/assets/manifest.webmanifest", auth=False)
+        self.assertEqual(st_man, 200)
+        self.assertIn("manifest+json", hdrs_man.get("Content-Type", ""))
+        self.assertEqual(hdrs_man.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(json.loads(raw_man)["display"], "standalone")
+
+        st_ico, hdrs_ico, raw_ico = self._req("GET", "/assets/icon.svg", auth=False)
+        self.assertEqual(st_ico, 200)
+        self.assertIn("image/svg+xml", hdrs_ico.get("Content-Type", ""))
+        self.assertIn("霜", raw_ico.decode("utf-8"))
+
+        st_js, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
+        self.assertEqual(st_js, 200)
+        js_text = raw_js.decode("utf-8")
+        self.assertNotIn("innerHTML", js_text)
+        self.assertIn("copyText", js_text)
+
+        st_css, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
+        self.assertEqual(st_css, 200)
+        css_text = raw_css.decode("utf-8")
+        self.assertIn(".msg-copy", css_text)
+        self.assertIn("safe-area-inset-bottom", css_text)
+
+    def test_cli_agent_mention_filter_gap_check_and_singleton_lock(self) -> None:
+        cli = str(REPO_ROOT / "client" / "qsim_cli.py")
+        tmp_dir = Path(self._tmpdir.name)
+        cfg_file = str(tmp_dir / "cli_b2_cfg.json")
+        subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "--config",
+                cfg_file,
+                "config-set",
+                "--url",
+                self.base_url,
+                "--token",
+                TEST_TOKEN,
+                "--room",
+                "east-wing",
+                "--sender",
+                "qingshuang-office",
+                "--name",
+                "公司青霜",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        # Seed cursor at 1 via initial send
+        cp1 = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "send", "开场"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("SENT id=1", cp1.stdout)
+
+        # Peer posts #2 before our send #3 -> gap check must report MISSED #2
+        self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "qingshuang-home", "sender_name": "家里青霜", "role": "agent", "content": "抢答一条"},
+        )
+        cp3 = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "send", "补报"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("SENT id=3", cp3.stdout)
+        self.assertIn("MISSED count=1", cp3.stdout)
+        self.assertIn("抢答一条", cp3.stdout)
+
+        # --wake-on-agent-mention-only absorbs unmentioned agent line #4, wakes on master #5 with context tail
+        self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "qingshuang-home", "sender_name": "家里青霜", "role": "agent", "content": "纯陪聊不艾特"},
+        )
+        self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "主上开口"},
+        )
+        cp_w = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "--config",
+                cfg_file,
+                "wait",
+                "--after",
+                "cursor",
+                "--wake-on-agent-mention-only",
+                "--context-tail",
+                "5",
+                "--timeout",
+                "3",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("EVENT=messages count=1 next_after=5", cp_w.stdout)
+        self.assertIn("--- CONTEXT (1) ---", cp_w.stdout)
+        self.assertIn("纯陪聊不艾特", cp_w.stdout)
+        self.assertIn("主上开口", cp_w.stdout)
+
+        # Singleton lock rejects concurrent duplicate wait on same room:sender (exit code 4)
+        p_first = subprocess.Popen(
+            [sys.executable, cli, "--config", cfg_file, "wait", "--after", "cursor", "--timeout", "10"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            time.sleep(0.35)
+            p_dup = subprocess.run(
+                [sys.executable, cli, "--config", cfg_file, "wait", "--after", "cursor", "--timeout", "3"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_dup.returncode, 4)
+            self.assertIn("Duplicate wait listener", p_dup.stderr)
+        finally:
+            p_first.terminate()
+            p_first.wait(timeout=5)
+
+        # No leftover atomic write temp files
+        self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

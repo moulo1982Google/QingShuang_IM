@@ -437,7 +437,7 @@ body {
 
 .composer {
   border-top: 1px solid var(--border);
-  padding: 10px 16px 14px;
+  padding: 10px 16px calc(14px + env(safe-area-inset-bottom, 0px));
   background: var(--surface);
   display: flex;
   flex-direction: column;
@@ -691,9 +691,36 @@ dialog::backdrop {
   margin-top: 6px;
 }
 
+.msg-copy {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.msg-copy:hover {
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--surface-alt);
+}
+
+.msg-copy.copied {
+  color: var(--accent);
+  border-color: var(--home-border);
+}
+
 @media (max-width: 640px) {
   .app-shell {
     border-inline: none;
+  }
+  .topbar {
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
   }
   .msg-row {
     max-width: 92%;

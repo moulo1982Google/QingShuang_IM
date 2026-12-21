@@ -29,7 +29,9 @@ DEFAULT_ROOM_ID = "east-wing"
 DEFAULT_ROOM_TITLE = "东厢传音镜 · 双机清谈"
 MAIN_HALL_ROOM_ID = "main-hall"
 MAIN_HALL_ROOM_TITLE = "霜印正厅 · 众人清谈"
-DEFAULT_AUTO_BUDGET = 10
+DEFAULT_AUTO_BUDGET = 0
+LOGIN_MAX_FAILURES = 10
+LOGIN_WINDOW_SECONDS = 300.0
 MAX_CONTENT_LEN = 16000
 MAX_WAIT_SECONDS = 120.0
 PRESENCE_TTL_SECONDS = 180.0
@@ -95,7 +97,7 @@ class RelayStore:
                     room_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     paused INTEGER NOT NULL DEFAULT 0,
-                    auto_budget INTEGER NOT NULL DEFAULT 10,
+                    auto_budget INTEGER NOT NULL DEFAULT 0,
                     auto_used INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
@@ -826,6 +828,50 @@ class SessionSigner:
         return self.authenticate_cookie_value(raw) is not None
 
 
+class LoginRateLimiter:
+    """In-memory sliding-window limiter for failed /api/auth/login attempts."""
+
+    def __init__(self, max_failures: int = LOGIN_MAX_FAILURES, window_seconds: float = LOGIN_WINDOW_SECONDS) -> None:
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    def _prune_locked(self, ip: str, now: float) -> list[float]:
+        cutoff = now - self.window_seconds
+        entries = [ts for ts in self._failures.get(ip, []) if ts > cutoff]
+        if entries:
+            self._failures[ip] = entries
+        else:
+            self._failures.pop(ip, None)
+        return entries
+
+    def retry_after(self, ip: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            entries = self._prune_locked(ip, now)
+            if len(entries) < self.max_failures:
+                return 0
+            wait = self.window_seconds - (now - entries[0])
+            return max(1, int(wait) + 1)
+
+    def record_failure(self, ip: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) > 500:
+                cutoff = now - self.window_seconds
+                stale = [k for k, v in self._failures.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._failures.pop(k, None)
+            entries = self._prune_locked(ip, now)
+            entries.append(now)
+            self._failures[ip] = entries
+
+    def reset(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
 class RelayHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -841,6 +887,7 @@ class RelayHTTPServer(ThreadingHTTPServer):
         self.store = store
         self.signer = signer
         self.web_dir = web_dir
+        self.login_limiter = LoginRateLimiter()
 
 
 class RelayRequestHandler(BaseHTTPRequestHandler):
@@ -855,6 +902,15 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
 
     def _is_https(self) -> bool:
         return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def _client_ip(self) -> str:
+        real_ip = self.headers.get("X-Real-IP", "").strip()
+        if real_ip:
+            return real_ip[:64]
+        xff = self.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",", 1)[0].strip()[:64]
+        return str(self.client_address[0])[:64]
 
     def _cookie_name(self) -> str:
         return "__Secure-qsim_session" if self._is_https() else "qsim_session"
@@ -980,6 +1036,10 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif rel_name.endswith(".js"):
             ctype = "application/javascript; charset=utf-8"
+        elif rel_name.endswith(".webmanifest"):
+            ctype = "application/manifest+json; charset=utf-8"
+        elif rel_name.endswith(".svg"):
+            ctype = "image/svg+xml"
         else:
             ctype = mimetypes.guess_type(rel_name)[0] or "application/octet-stream"
         self.send_response(HTTPStatus.OK)
@@ -1195,6 +1255,15 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/auth/login":
+            client_ip = self._client_ip()
+            retry_after = self.relay.login_limiter.retry_after(client_ip)
+            if retry_after > 0:
+                self._send_json(
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    {"ok": False, "error": "rate_limited", "message": "Too many failed attempts. Try again later."},
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
+                return
             ok, data = self._read_json_body()
             if not ok:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
@@ -1202,8 +1271,10 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             token = str(data.get("token", "")).strip()
             principal = self.relay.signer.authenticate_token(token)
             if principal is None:
+                self.relay.login_limiter.record_failure(client_ip)
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "invalid_token"})
                 return
+            self.relay.login_limiter.reset(client_ip)
             cookie_val = self.relay.signer.make_cookie_value(principal)
             cname = self._cookie_name()
             flags = f"{cname}={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"

@@ -1,0 +1,18 @@
+{
+  "name": "东厢传音镜 · QingShuang IM",
+  "short_name": "传音镜",
+  "description": "多终端实时传音与群聊中转台",
+  "start_url": "../",
+  "scope": "../",
+  "display": "standalone",
+  "background_color": "#0f1419",
+  "theme_color": "#1c6b72",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

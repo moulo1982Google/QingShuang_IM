@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import deque
+import ctypes
 import io
 import json
 import os
+import re
 import socket
 import ssl
 import sys
@@ -209,6 +211,88 @@ def load_cursor(path: Path, key: str) -> int | None:
         return None
 
 
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _lock_file_for(cursor_path: Path, key: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", key)
+    return cursor_path.with_name(f"{cursor_path.stem}_locks") / f"{safe}.pid"
+
+
+def _acquire_wait_lock(lock_path: Path) -> tuple[bool, int | None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    my_pid = os.getpid()
+    if lock_path.is_file():
+        try:
+            existing_pid = int(lock_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            existing_pid = 0
+        if existing_pid > 0 and existing_pid != my_pid and _pid_is_alive(existing_pid):
+            return False, existing_pid
+    _tmp = lock_path.with_name(f".{lock_path.name}.{my_pid}.tmp")
+    try:
+        _tmp.write_text(f"{my_pid}\n", encoding="utf-8")
+        os.replace(_tmp, lock_path)
+    finally:
+        if _tmp.exists():
+            try:
+                _tmp.unlink()
+            except OSError:
+                pass
+    return True, my_pid
+
+
+def _release_wait_lock(lock_path: Path) -> None:
+    try:
+        if not lock_path.is_file():
+            return
+        owner = int(lock_path.read_text(encoding="utf-8").strip())
+        if owner == os.getpid():
+            lock_path.unlink()
+    except Exception:
+        pass
+
+
 def save_cursor(path: Path, key: str, last_id: int) -> None:
     data: dict[str, int] = {}
     if path.is_file():
@@ -225,8 +309,7 @@ def save_cursor(path: Path, key: str, last_id: int) -> None:
     prev = data.get(key, 0)
     if last_id >= prev:
         data[key] = int(last_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json(path, data)
 
 
 def _stats_file(args: argparse.Namespace) -> Path:
@@ -262,8 +345,7 @@ def record_wait_stats(
     bucket["debounced_merged"] = int(bucket.get("debounced_merged", 0)) + debounced_merged
     bucket["wakeups"] = int(bucket.get("wakeups", 0)) + wakeups
     data[key] = bucket
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(path, data)
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -339,16 +421,39 @@ def cmd_send(args: argparse.Namespace) -> int:
     if status not in (200, 201):
         sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
         return 3 if status == 409 else 1
-    if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-        return 0
     msg = data["message"]
     room = data["room"]
-    save_cursor(_cursor_file(args), _cursor_key(conn), int(msg["id"]))
+    msg_id = int(msg["id"])
+    cursor_path = _cursor_file(args)
+    ckey = _cursor_key(conn)
+    prev_cursor = load_cursor(cursor_path, ckey)
+    missed: list[dict[str, Any]] = []
+    if prev_cursor is not None and msg_id > prev_cursor + 1:
+        try:
+            q = urllib.parse.urlencode({"after": str(prev_cursor), "limit": "20"})
+            st_m, data_m = http_json(conn, "GET", f"api/rooms/{urllib.parse.quote(conn['room'])}/messages?{q}")
+            if st_m == 200:
+                missed = [
+                    m for m in (data_m.get("messages") or [])
+                    if int(m["id"]) < msg_id and m.get("sender_id") != conn["sender_id"]
+                ]
+        except Exception:
+            missed = []
+    save_cursor(cursor_path, ckey, msg_id)
+    if args.json:
+        out = dict(data)
+        if missed:
+            out["missed"] = missed
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
     budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
     print(
-        f"SENT id={msg['id']} sender={msg['sender_name']} auto_turns={budget_label} paused={room['paused']}"
+        f"SENT id={msg_id} sender={msg['sender_name']} auto_turns={budget_label} paused={room['paused']}"
     )
+    if missed:
+        print(f"MISSED count={len(missed)} (between #{prev_cursor} and #{msg_id}):")
+        for m in missed:
+            print(format_message_line(m))
     return 0
 
 
@@ -440,10 +545,22 @@ def cmd_wait(args: argparse.Namespace) -> int:
     stats_path = _stats_file(args)
     ckey = _cursor_key(conn)
     mention_only = bool(getattr(args, "mention_only", False))
+    wake_on_agent_mention = bool(getattr(args, "wake_on_agent_mention_only", False))
+    filtering_mode = mention_only or wake_on_agent_mention
     context_tail_n = max(0, int(getattr(args, "context_tail", 10)))
     debounce_sec = max(0.0, float(getattr(args, "debounce", 0.0)))
     mention_terms = _build_mention_terms(conn, getattr(args, "mention_terms", "") or "")
     tail_buf: deque[dict[str, Any]] = deque(maxlen=max(context_tail_n, 1)) if context_tail_n > 0 else deque(maxlen=1)
+    lock_path = _lock_file_for(cursor_path, ckey)
+    allow_dup = bool(getattr(args, "allow_duplicate", False))
+    if not allow_dup:
+        ok_lock, existing_pid = _acquire_wait_lock(lock_path)
+        if not ok_lock:
+            sys.stderr.write(
+                f"ERROR: Duplicate wait listener for {ckey} already running (pid={existing_pid}). "
+                "Stop the existing listener or pass --allow-duplicate.\n"
+            )
+            return 4
 
     if args.after == "cursor":
         saved = load_cursor(cursor_path, ckey)
@@ -486,7 +603,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
                 "last_id": last_id,
                 "room": last_room_info,
             }
-            if mention_only and ctx_msgs:
+            if filtering_mode and ctx_msgs:
                 payload["context"] = ctx_msgs
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
@@ -499,7 +616,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             f"EVENT=messages count={len(msgs_to_emit)} next_after={last_id} "
             f"paused={last_room_info.get('paused')} auto_turns={budget_label}"
         )
-        if mention_only and ctx_msgs:
+        if filtering_mode and ctx_msgs:
             print(f"--- CONTEXT ({len(ctx_msgs)}) ---")
             for cm in ctx_msgs:
                 print(format_message_line(cm))
@@ -508,7 +625,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
             print(format_message_line(m))
         return 0
 
-    while True:
+    try:
+      while True:
         now = time.monotonic()
         if debounce_deadline is not None and now >= debounce_deadline:
             last_id = after_id
@@ -565,16 +683,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
             msgs = data["messages"]
             last_room_info = data.get("room") or {}
             after_id = int(msgs[-1]["id"])
-            if not mention_only:
+            if not filtering_mode:
                 record_wait_stats(stats_path, ckey, seen=len(msgs))
                 return _emit_messages(msgs, [], after_id)
 
-            # In mention-only mode, silently advance cursor past non-mention chatter to avoid replay storms.
+            # In mention-filtering mode, silently advance cursor past non-waking chatter to avoid replay storms.
             hit_any = False
             absorbed_now = 0
             merged_now = 0
             for m in msgs:
-                if _matches_mention(m, mention_terms):
+                is_direct_wake = (not mention_only) and m.get("role") in ("master", "system")
+                if is_direct_wake or _matches_mention(m, mention_terms):
                     if matched_msgs:
                         merged_now += 1
                     matched_msgs.append(m)
@@ -600,6 +719,9 @@ def cmd_wait(args: argparse.Namespace) -> int:
             matched_ids = {int(m["id"]) for m in matched_msgs}
             ctx = [m for m in list(tail_buf) if int(m["id"]) not in matched_ids][-context_tail_n:] if context_tail_n > 0 else []
             return _emit_messages(matched_msgs, ctx, after_id)
+    finally:
+        if not allow_dup:
+            _release_wait_lock(lock_path)
 
 
 def cmd_control(args: argparse.Namespace) -> int:
@@ -672,6 +794,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_wt.add_argument("--cursor-file", default="", help="Optional path for persisted unread cursor JSON")
     sp_wt.add_argument("--stats-file", default="", help="Optional path for IM wakeup savings stats JSON")
     sp_wt.add_argument("--mention-only", action="store_true", help="Only wake up on @mentions (absorb casual lines & advance cursor)")
+    sp_wt.add_argument("--wake-on-agent-mention-only", action="store_true", help="Always wake on master/system; only wake on agent msgs that @mention you")
+    sp_wt.add_argument("--allow-duplicate", action="store_true", help="Allow duplicate wait listeners for the same room:sender")
     sp_wt.add_argument("--mention-terms", default="", help="Comma-separated mention substrings (default: @name,@id,@所有人,@all)")
     sp_wt.add_argument("--context-tail", type=int, default=10, help="Include N preceding overheard lines when woken by @mention")
     sp_wt.add_argument("--debounce", type=float, default=0.0, help="Wait seconds after first @mention to coalesce rapid mentions")
