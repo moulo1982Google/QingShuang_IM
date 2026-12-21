@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_PATH = Path.home() / ".gemini" / "qingshuang_im.json"
+DEFAULT_CURSOR_PATH = Path.home() / ".gemini" / "qingshuang_im_cursors.json"
 TERMINAL_ROLE_FILE = Path.home() / ".gemini" / "frost_terminal_role.txt"
 OFFICE_HOSTNAMES = {"DESKTOP-TQHVSU5"}
 DEFAULT_ROOM = "east-wing"
@@ -181,6 +182,51 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cursor_key(conn: dict[str, Any]) -> str:
+    return f"{conn['room']}:{conn['sender_id']}"
+
+
+def _cursor_file(args: argparse.Namespace) -> Path:
+    custom = getattr(args, "cursor_file", None)
+    if custom:
+        return Path(custom)
+    cfg_path = getattr(args, "config", None)
+    if cfg_path:
+        return Path(cfg_path).with_name(f"{Path(cfg_path).stem}_cursors.json")
+    return DEFAULT_CURSOR_PATH
+
+
+def load_cursor(path: Path, key: str) -> int | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        val = data.get(key) if isinstance(data, dict) else None
+        return int(val) if val is not None else None
+    except Exception:
+        return None
+
+
+def save_cursor(path: Path, key: str, last_id: int) -> None:
+    data: dict[str, int] = {}
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                for k, v in existing.items():
+                    try:
+                        data[str(k)] = int(v)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    prev = data.get(key, 0)
+    if last_id >= prev:
+        data[key] = int(last_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     conn = resolve_connection(args)
     q = urllib.parse.urlencode({"after": str(args.after), "limit": str(args.limit)})
@@ -188,12 +234,15 @@ def cmd_read(args: argparse.Namespace) -> int:
     if status != 200:
         sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
         return 1
+    msgs = data.get("messages") or []
+    last_id = int(data.get("last_id", 0))
+    if last_id > 0:
+        save_cursor(_cursor_file(args), _cursor_key(conn), last_id)
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
-    msgs = data.get("messages") or []
     room = data.get("room") or {}
-    print(f"Room={conn['room']} count={len(msgs)} last_id={data.get('last_id', 0)} paused={room.get('paused')}")
+    print(f"Room={conn['room']} count={len(msgs)} last_id={last_id} paused={room.get('paused')}")
     for m in msgs:
         print(format_message_line(m))
     return 0
@@ -227,6 +276,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         return 0
     msg = data["message"]
     room = data["room"]
+    save_cursor(_cursor_file(args), _cursor_key(conn), int(msg["id"]))
     budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
     print(
         f"SENT id={msg['id']} sender={msg['sender_name']} auto_turns={budget_label} paused={room['paused']}"
@@ -290,6 +340,7 @@ def cmd_send_image(args: argparse.Namespace) -> int:
         return 0
     msg = data["message"]
     room = data["room"]
+    save_cursor(_cursor_file(args), _cursor_key(conn), int(msg["id"]))
     budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
     print(f"SENT id={msg['id']} sender={msg['sender_name']} image={img_id} auto_turns={budget_label} paused={room['paused']}")
     return 0
@@ -298,13 +349,27 @@ def cmd_send_image(args: argparse.Namespace) -> int:
 def cmd_wait(args: argparse.Namespace) -> int:
     conn = resolve_connection(args)
     room_q = urllib.parse.quote(conn["room"])
+    cursor_path = _cursor_file(args)
+    ckey = _cursor_key(conn)
 
-    if args.after == "auto":
+    if args.after == "cursor":
+        saved = load_cursor(cursor_path, ckey)
+        if saved is not None:
+            after_id = saved
+        else:
+            st_code, st_data = http_json(conn, "GET", f"api/rooms/{room_q}/state")
+            if st_code != 200:
+                sys.stderr.write(f"ERROR ({st_code}): {json.dumps(st_data, ensure_ascii=False)}\n")
+                return 1
+            after_id = int(st_data.get("last_id", 0))
+            save_cursor(cursor_path, ckey, after_id)
+    elif args.after == "auto":
         st_code, st_data = http_json(conn, "GET", f"api/rooms/{room_q}/state")
         if st_code != 200:
             sys.stderr.write(f"ERROR ({st_code}): {json.dumps(st_data, ensure_ascii=False)}\n")
             return 1
         after_id = int(st_data.get("last_id", 0))
+        save_cursor(cursor_path, ckey, after_id)
     else:
         after_id = int(args.after)
 
@@ -358,12 +423,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
         backoff = 3.0
 
         if data.get("event") == "messages" and data.get("messages"):
+            msgs = data["messages"]
+            last_id = int(msgs[-1]["id"])
+            save_cursor(cursor_path, ckey, last_id)
             if args.json:
                 print(json.dumps(data, ensure_ascii=False, indent=2))
                 return 0
             room = data.get("room") or {}
-            msgs = data["messages"]
-            last_id = int(data.get("last_id", msgs[-1]["id"]))
             budget_label = "unlimited" if room.get("auto_budget") == 0 else f"{room.get('auto_used')}/{room.get('auto_budget')}"
             print(f"EVENT=messages count={len(msgs)} next_after={last_id} paused={room.get('paused')} auto_turns={budget_label}")
             for m in msgs:
@@ -437,7 +503,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_si.set_defaults(func=cmd_send_image)
 
     sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
-    sp_wt.add_argument("--after", default="auto", help="Message ID cursor or 'auto'")
+    sp_wt.add_argument("--after", default="cursor", help="Message ID cursor, 'cursor' (saved unread), or 'auto' (latest)")
+    sp_wt.add_argument("--cursor-file", default="", help="Optional path for persisted unread cursor JSON")
     sp_wt.add_argument("--timeout", type=float, default=300.0, help="Total wait seconds (0 = indefinite)")
     sp_wt.add_argument("--poll-slice", type=float, default=50.0, help="Single HTTP poll slice in seconds")
     sp_wt.add_argument("--include-self", action="store_true", help="Do not filter out own sender_id")

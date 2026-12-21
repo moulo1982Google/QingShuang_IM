@@ -249,6 +249,27 @@ class RelayServerTestCase(unittest.TestCase):
         )
         self.assertIn("午安，公司那头还好吗？", cp_read.stdout)
 
+        # Offline peer message posted after cursor=1 MUST be immediately delivered by `wait --after cursor`
+        self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={
+                "sender_id": "master",
+                "sender_name": "相公",
+                "role": "master",
+                "content": "你睡着的时候我说的话",
+            },
+        )
+        cp_wait = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "wait", "--after", "cursor", "--timeout", "3"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("EVENT=messages count=1 next_after=2", cp_wait.stdout)
+        self.assertIn("你睡着的时候我说的话", cp_wait.stdout)
+
     def test_scoped_tokens_room_and_sender_isolation(self) -> None:
         fox_token = "tushan-yue-scoped-token-2026-test"
         tmp_dir = Path(self._tmpdir.name)
