@@ -584,6 +584,7 @@ class RelayStore:
                 probe = subprocess.run(
                     [
                         ffprobe_bin,
+                        "-protocol_whitelist", "file",
                         "-v", "error",
                         "-select_streams", "v:0",
                         "-show_entries", "stream=codec_type",
@@ -604,6 +605,8 @@ class RelayStore:
                 enc = subprocess.run(
                     [
                         ffmpeg_bin,
+                        "-nostdin",
+                        "-protocol_whitelist", "file",
                         "-y",
                         "-i", str(in_path),
                         "-t", str(int(DEFAULT_VIDEO_MAX_SECONDS)),
@@ -633,6 +636,7 @@ class RelayStore:
                 meta_probe = subprocess.run(
                     [
                         ffprobe_bin,
+                        "-protocol_whitelist", "file",
                         "-v", "error",
                         "-select_streams", "v:0",
                         "-show_entries", "stream=width,height:format=duration",
@@ -658,6 +662,8 @@ class RelayStore:
                 subprocess.run(
                     [
                         ffmpeg_bin,
+                        "-nostdin",
+                        "-protocol_whitelist", "file",
                         "-y",
                         "-i", str(tmp_mp4),
                         "-frames:v", "1",

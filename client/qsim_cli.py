@@ -139,8 +139,15 @@ def http_json(
 
 
 def format_message_line(msg: dict[str, Any]) -> str:
-    atts = (msg.get("meta") or {}).get("attachments") or []
-    suffix = f" [图片 x{len(atts)}]" if atts else ""
+    meta = msg.get("meta") or {}
+    atts = meta.get("attachments") or []
+    vids = meta.get("videos") or []
+    tags: list[str] = []
+    if atts:
+        tags.append(f"[图片 x{len(atts)}]")
+    if vids:
+        tags.append(f"[视频 x{len(vids)}]")
+    suffix = (" " + " ".join(tags)) if tags else ""
     body = msg["content"] if msg["content"] else ""
     return f"#{msg['id']} [{msg['created_at']}] {msg['sender_name']} ({msg['sender_id']}/{msg['role']}): {body}{suffix}"
 
