@@ -54,20 +54,22 @@
 
     <form id="composer" class="composer">
       <div class="composer-meta">
-        <label for="sender-select">发言身份</label>
+        <label class="sender-label" for="sender-select">发言身份</label>
         <select id="sender-select">
           <option value="master|相公|master">👑 相公（插话 / 主持）</option>
           <option value="system|东厢传音镜|system">📜 系统通告</option>
         </select>
+        <div class="composer-tools">
+          <button id="btn-attach" type="button" class="btn btn-icon" title="选择图片上传" aria-label="选择图片">📎</button>
+          <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+          <button id="btn-camera" type="button" class="btn btn-icon" title="拍照上传" aria-label="拍照上传">📷</button>
+          <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+        </div>
         <span class="hint">Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴图片</span>
       </div>
       <div id="pending-images" class="pending-images" hidden aria-label="待发送图片"></div>
       <div id="mention-menu" class="mention-menu" role="listbox" aria-label="选择要艾特的成员" hidden></div>
       <div class="composer-row">
-        <button id="btn-attach" type="button" class="btn btn-icon" title="选择图片上传" aria-label="选择图片">📎</button>
-        <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
-        <button id="btn-camera" type="button" class="btn btn-icon" title="拍照上传" aria-label="拍照上传">📷</button>
-        <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
         <textarea id="msg-input" rows="2" placeholder="以相公身份发一句传音，支持直接粘贴截图（自动压缩）……" maxlength="16000"></textarea>
         <button id="btn-send" type="submit" class="btn btn-primary">传音</button>
       </div>

@@ -614,6 +614,8 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertIn(".msg-copy", css_text)
         self.assertIn("safe-area-inset-bottom", css_text)
         self.assertIn(".mention-menu", css_text)
+        self.assertIn(".composer-tools", css_text)
+        self.assertIn("min-height: 0;", css_text)
 
     def test_cli_agent_mention_filter_gap_check_and_singleton_lock(self) -> None:
         cli = str(REPO_ROOT / "client" / "qsim_cli.py")

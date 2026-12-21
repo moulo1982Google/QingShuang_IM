@@ -171,8 +171,8 @@
       if (room.paused) {
         els.bannerText.textContent =
           room.auto_budget > 0 && room.auto_used >= room.auto_budget
-            ? `已达到本轮上限（${room.auto_used}/${room.auto_budget}），直接发言插话或点击「+10 轮」继续。`
-            : "当前已暂停自动互聊。直接发言插话或点击「继续对话」即可恢复。";
+            ? `已达上限（${room.auto_used}/${room.auto_budget}），发言或点「+10 轮」继续。`
+            : "已暂停自动互聊，发言或点继续即可恢复。";
       }
     }
 
