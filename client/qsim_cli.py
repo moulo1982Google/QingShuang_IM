@@ -243,19 +243,29 @@ def cmd_wait(args: argparse.Namespace) -> int:
         after_id = int(args.after)
 
     exclude = "" if args.include_self else conn["sender_id"]
-    deadline = time.monotonic() + max(1.0, float(args.timeout))
+    indefinite = float(args.timeout) <= 0
+    deadline = None if indefinite else (time.monotonic() + max(1.0, float(args.timeout)))
     slice_sec = max(1.0, min(float(args.poll_slice), 110.0))
+    backoff = 3.0
 
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if args.json:
-                print(json.dumps({"ok": True, "event": "timeout", "messages": [], "last_id": after_id}, ensure_ascii=False))
-            else:
-                print(f"EVENT=timeout last_id={after_id}")
-            return 0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if args.json:
+                    print(
+                        json.dumps(
+                            {"ok": True, "event": "timeout", "messages": [], "last_id": after_id},
+                            ensure_ascii=False,
+                        )
+                    )
+                else:
+                    print(f"EVENT=timeout last_id={after_id}")
+                return 0
+            this_slice = min(slice_sec, max(1.0, remaining))
+        else:
+            this_slice = slice_sec
 
-        this_slice = min(slice_sec, max(1.0, remaining))
         params = {
             "after": str(after_id),
             "timeout": f"{this_slice:.1f}",
@@ -265,10 +275,21 @@ def cmd_wait(args: argparse.Namespace) -> int:
         if exclude:
             params["exclude_sender"] = exclude
         q = urllib.parse.urlencode(params)
-        status, data = http_json(conn, "GET", f"api/rooms/{room_q}/wait?{q}", timeout=this_slice + 15.0)
+        try:
+            status, data = http_json(conn, "GET", f"api/rooms/{room_q}/wait?{q}", timeout=this_slice + 15.0)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            time.sleep(backoff)
+            backoff = min(backoff * 1.5, 30.0)
+            continue
+
         if status != 200:
+            if status in (502, 503, 504):
+                time.sleep(backoff)
+                backoff = min(backoff * 1.5, 30.0)
+                continue
             sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
             return 1
+        backoff = 3.0
 
         if data.get("event") == "messages" and data.get("messages"):
             if args.json:
@@ -344,7 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
     sp_wt.add_argument("--after", default="auto", help="Message ID cursor or 'auto'")
-    sp_wt.add_argument("--timeout", type=float, default=300.0, help="Total wait budget in seconds")
+    sp_wt.add_argument("--timeout", type=float, default=300.0, help="Total wait seconds (0 = indefinite)")
     sp_wt.add_argument("--poll-slice", type=float, default=50.0, help="Single HTTP poll slice in seconds")
     sp_wt.add_argument("--include-self", action="store_true", help="Do not filter out own sender_id")
     sp_wt.set_defaults(func=cmd_wait)
