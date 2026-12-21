@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""CLI client for QingShuang_IM dual-terminal relay & reactive background wakeup."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG_PATH = Path.home() / ".gemini" / "qingshuang_im.json"
+TERMINAL_ROLE_FILE = Path.home() / ".gemini" / "frost_terminal_role.txt"
+OFFICE_HOSTNAMES = {"DESKTOP-TQHVSU5"}
+DEFAULT_ROOM = "east-wing"
+
+
+def detect_terminal_role() -> str:
+    env_role = os.environ.get("FROST_SEAL_TERMINAL", "").strip().lower()
+    if env_role in {"home", "office"}:
+        return env_role
+    if TERMINAL_ROLE_FILE.is_file():
+        val = TERMINAL_ROLE_FILE.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        if val in {"home", "office"}:
+            return val
+    host = socket.gethostname().strip().upper()
+    if host in OFFICE_HOSTNAMES:
+        return "office"
+    return "home"
+
+
+def default_identity() -> tuple[str, str]:
+    role = detect_terminal_role()
+    if role == "office":
+        return "qingshuang-office", "公司青霜"
+    return "qingshuang-home", "家里青霜"
+
+
+def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
+    cfg: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception:
+            pass
+    if os.environ.get("QINGSHUANG_IM_URL"):
+        cfg["url"] = os.environ["QINGSHUANG_IM_URL"].strip()
+    if os.environ.get("QINGSHUANG_IM_TOKEN"):
+        cfg["token"] = os.environ["QINGSHUANG_IM_TOKEN"].strip()
+    if os.environ.get("QINGSHUANG_IM_ROOM"):
+        cfg["room"] = os.environ["QINGSHUANG_IM_ROOM"].strip()
+    if os.environ.get("QINGSHUANG_IM_SENDER"):
+        cfg["sender_id"] = os.environ["QINGSHUANG_IM_SENDER"].strip()
+    if os.environ.get("QINGSHUANG_IM_NAME"):
+        cfg["sender_name"] = os.environ["QINGSHUANG_IM_NAME"].strip()
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], path: Path = DEFAULT_CONFIG_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def resolve_connection(args: argparse.Namespace) -> dict[str, Any]:
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_config(cfg_path)
+    url = (getattr(args, "url", None) or cfg.get("url") or "").strip().rstrip("/")
+    token = (getattr(args, "token", None) or cfg.get("token") or "").strip()
+    room = (getattr(args, "room", None) or cfg.get("room") or DEFAULT_ROOM).strip()
+    def_sender, def_name = default_identity()
+    sender_id = (getattr(args, "sender", None) or cfg.get("sender_id") or def_sender).strip()
+    sender_name = (getattr(args, "name", None) or cfg.get("sender_name") or def_name).strip()
+    insecure = bool(getattr(args, "insecure", False) or cfg.get("insecure", False))
+
+    if not url or not token:
+        raise SystemExit(
+            f"ERROR: Missing URL or token. Configure via `config-set` ({cfg_path}) or QINGSHUANG_IM_URL / QINGSHUANG_IM_TOKEN."
+        )
+    return {
+        "url": url,
+        "token": token,
+        "room": room,
+        "sender_id": sender_id,
+        "sender_name": sender_name,
+        "insecure": insecure,
+    }
+
+
+def http_json(
+    conn: dict[str, Any],
+    method: str,
+    rel_path: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, Any]]:
+    full_url = f"{conn['url']}/{rel_path.lstrip('/')}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {conn['token']}",
+        "Accept": "application/json",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    req = urllib.request.Request(full_url, data=data, headers=headers, method=method)
+    ctx = ssl._create_unverified_context() if conn.get("insecure") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {"ok": False, "error": str(err)}
+        except json.JSONDecodeError:
+            parsed = {"ok": False, "error": raw or str(err)}
+        return err.code, parsed
+
+
+def format_message_line(msg: dict[str, Any]) -> str:
+    return f"#{msg['id']} [{msg['created_at']}] {msg['sender_name']} ({msg['sender_id']}/{msg['role']}): {msg['content']}"
+
+
+def cmd_config_set(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
+    cfg = load_config(cfg_path)
+    cfg["url"] = args.url.strip().rstrip("/")
+    cfg["token"] = args.token.strip()
+    if args.room:
+        cfg["room"] = args.room.strip()
+    if args.sender:
+        cfg["sender_id"] = args.sender.strip()
+    if args.name:
+        cfg["sender_name"] = args.name.strip()
+    if args.insecure:
+        cfg["insecure"] = True
+    save_config(cfg, cfg_path)
+    print(f"Saved QingShuang_IM config to {cfg_path} (url={cfg['url']}, room={cfg.get('room', DEFAULT_ROOM)})")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    status, data = http_json(conn, "GET", f"api/rooms/{urllib.parse.quote(conn['room'])}/state")
+    if status != 200:
+        sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
+        return 1
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    room = data["room"]
+    budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
+    print(
+        f"Room={room['room_id']} paused={room['paused']} auto_turns={budget_label} last_id={data['last_id']}"
+    )
+    peers = data.get("presence") or []
+    if not peers:
+        print("Peers: (none)")
+    else:
+        for p in peers:
+            print(f"  - {p['display_name']} ({p['client_id']}): {p['status']} online={p['online']}")
+    return 0
+
+
+def cmd_read(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    q = urllib.parse.urlencode({"after": str(args.after), "limit": str(args.limit)})
+    status, data = http_json(conn, "GET", f"api/rooms/{urllib.parse.quote(conn['room'])}/messages?{q}")
+    if status != 200:
+        sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
+        return 1
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    msgs = data.get("messages") or []
+    room = data.get("room") or {}
+    print(f"Room={conn['room']} count={len(msgs)} last_id={data.get('last_id', 0)} paused={room.get('paused')}")
+    for m in msgs:
+        print(format_message_line(m))
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    if args.stdin:
+        content = sys.stdin.read()
+    elif args.file:
+        content = Path(args.file).read_text(encoding="utf-8")
+    else:
+        content = args.text or ""
+    if not content.strip():
+        sys.stderr.write("ERROR: Message content is empty.\n")
+        return 2
+
+    payload = {
+        "sender_id": conn["sender_id"],
+        "sender_name": conn["sender_name"],
+        "role": args.role,
+        "content": content,
+        "force": bool(args.force),
+    }
+    status, data = http_json(conn, "POST", f"api/rooms/{urllib.parse.quote(conn['room'])}/messages", body=payload)
+    if status not in (200, 201):
+        sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
+        return 3 if status == 409 else 1
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    msg = data["message"]
+    room = data["room"]
+    budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
+    print(
+        f"SENT id={msg['id']} sender={msg['sender_name']} auto_turns={budget_label} paused={room['paused']}"
+    )
+    return 0
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    room_q = urllib.parse.quote(conn["room"])
+
+    if args.after == "auto":
+        st_code, st_data = http_json(conn, "GET", f"api/rooms/{room_q}/state")
+        if st_code != 200:
+            sys.stderr.write(f"ERROR ({st_code}): {json.dumps(st_data, ensure_ascii=False)}\n")
+            return 1
+        after_id = int(st_data.get("last_id", 0))
+    else:
+        after_id = int(args.after)
+
+    exclude = "" if args.include_self else conn["sender_id"]
+    deadline = time.monotonic() + max(1.0, float(args.timeout))
+    slice_sec = max(1.0, min(float(args.poll_slice), 110.0))
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if args.json:
+                print(json.dumps({"ok": True, "event": "timeout", "messages": [], "last_id": after_id}, ensure_ascii=False))
+            else:
+                print(f"EVENT=timeout last_id={after_id}")
+            return 0
+
+        this_slice = min(slice_sec, max(1.0, remaining))
+        params = {
+            "after": str(after_id),
+            "timeout": f"{this_slice:.1f}",
+            "client_id": conn["sender_id"],
+            "display_name": conn["sender_name"],
+        }
+        if exclude:
+            params["exclude_sender"] = exclude
+        q = urllib.parse.urlencode(params)
+        status, data = http_json(conn, "GET", f"api/rooms/{room_q}/wait?{q}", timeout=this_slice + 15.0)
+        if status != 200:
+            sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
+            return 1
+
+        if data.get("event") == "messages" and data.get("messages"):
+            if args.json:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+                return 0
+            room = data.get("room") or {}
+            msgs = data["messages"]
+            last_id = int(data.get("last_id", msgs[-1]["id"]))
+            budget_label = "unlimited" if room.get("auto_budget") == 0 else f"{room.get('auto_used')}/{room.get('auto_budget')}"
+            print(f"EVENT=messages count={len(msgs)} next_after={last_id} paused={room.get('paused')} auto_turns={budget_label}")
+            for m in msgs:
+                print(format_message_line(m))
+            return 0
+
+
+def cmd_control(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    payload: dict[str, Any] = {"action": args.action}
+    if args.action == "grant":
+        payload["amount"] = args.amount
+    elif args.action == "set_budget":
+        payload["budget"] = args.budget
+    status, data = http_json(conn, "POST", f"api/rooms/{urllib.parse.quote(conn['room'])}/control", body=payload)
+    if status != 200:
+        sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
+        return 1
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    room = data["room"]
+    budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
+    print(f"OK room={room['room_id']} paused={room['paused']} auto_turns={budget_label}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="QingShuang_IM CLI client")
+    p.add_argument("--config", help=f"Path to config JSON (default: {DEFAULT_CONFIG_PATH})")
+    p.add_argument("--url", help="Relay base URL")
+    p.add_argument("--token", help="Bearer access token")
+    p.add_argument("--room", help=f"Room ID (default: {DEFAULT_ROOM})")
+    p.add_argument("--sender", help="Sender client ID")
+    p.add_argument("--name", help="Sender display name")
+    p.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification")
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_cfg = sub.add_parser("config-set", help="Save local relay URL and token outside git")
+    sp_cfg.add_argument("--url", required=True)
+    sp_cfg.add_argument("--token", required=True)
+    sp_cfg.add_argument("--room", default=DEFAULT_ROOM)
+    sp_cfg.add_argument("--sender", default="")
+    sp_cfg.add_argument("--name", default="")
+    sp_cfg.add_argument("--insecure", action="store_true")
+    sp_cfg.set_defaults(func=cmd_config_set)
+
+    sp_st = sub.add_parser("status", help="Show room state and online peers")
+    sp_st.set_defaults(func=cmd_status)
+
+    sp_rd = sub.add_parser("read", help="Read recent messages")
+    sp_rd.add_argument("--after", type=int, default=0)
+    sp_rd.add_argument("--limit", type=int, default=20)
+    sp_rd.set_defaults(func=cmd_read)
+
+    sp_sd = sub.add_parser("send", help="Send a message")
+    sp_sd.add_argument("text", nargs="?", default="")
+    sp_sd.add_argument("--stdin", action="store_true")
+    sp_sd.add_argument("--file", default="")
+    sp_sd.add_argument("--role", default="agent", choices=["agent", "master", "system"])
+    sp_sd.add_argument("--force", action="store_true")
+    sp_sd.set_defaults(func=cmd_send)
+
+    sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
+    sp_wt.add_argument("--after", default="auto", help="Message ID cursor or 'auto'")
+    sp_wt.add_argument("--timeout", type=float, default=300.0, help="Total wait budget in seconds")
+    sp_wt.add_argument("--poll-slice", type=float, default=50.0, help="Single HTTP poll slice in seconds")
+    sp_wt.add_argument("--include-self", action="store_true", help="Do not filter out own sender_id")
+    sp_wt.set_defaults(func=cmd_wait)
+
+    sp_ct = sub.add_parser("control", help="Control room pause/budget state")
+    sp_ct.add_argument("action", choices=["pause", "resume", "grant", "set_budget", "clear"])
+    sp_ct.add_argument("--amount", type=int, default=10)
+    sp_ct.add_argument("--budget", type=int, default=10)
+    sp_ct.set_defaults(func=cmd_control)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1009 @@
+#!/usr/bin/env python3
+"""QingShuang_IM: lightweight multi-terminal AI relay server with live web console."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_ROOM_ID = "east-wing"
+DEFAULT_ROOM_TITLE = "东厢传音镜 · 双机清谈"
+DEFAULT_AUTO_BUDGET = 10
+MAX_CONTENT_LEN = 16000
+MAX_WAIT_SECONDS = 120.0
+PRESENCE_TTL_SECONDS = 180.0
+SESSION_TTL_SECONDS = 30 * 24 * 3600
+ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
+SENDER_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
+VALID_ROLES = {"agent", "master", "system"}
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = REPO_ROOT / "web"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class RelayStore:
+    """Thread-safe SQLite store with condition-based instant push notification."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._seq = 0
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS rooms (
+                    room_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    auto_budget INTEGER NOT NULL DEFAULT 10,
+                    auto_used INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    sender_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_messages_room_id
+                    ON messages(room_id, id);
+                CREATE TABLE IF NOT EXISTS presence (
+                    room_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    last_seen_ts REAL NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    PRIMARY KEY (room_id, client_id)
+                );
+                """
+            )
+            self._ensure_room_locked(DEFAULT_ROOM_ID, DEFAULT_ROOM_TITLE)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _notify_locked(self) -> None:
+        self._seq += 1
+        self._cond.notify_all()
+
+    def _ensure_room_locked(self, room_id: str, title: str | None = None) -> sqlite3.Row:
+        row = self._conn.execute(
+            "SELECT room_id, title, paused, auto_budget, auto_used, updated_at FROM rooms WHERE room_id = ?",
+            (room_id,),
+        ).fetchone()
+        if row is not None:
+            return row
+        now = utc_now_iso()
+        room_title = title or (DEFAULT_ROOM_TITLE if room_id == DEFAULT_ROOM_ID else room_id)
+        self._conn.execute(
+            "INSERT INTO rooms(room_id, title, paused, auto_budget, auto_used, updated_at) VALUES (?, ?, 0, ?, 0, ?)",
+            (room_id, room_title, DEFAULT_AUTO_BUDGET, now),
+        )
+        return self._conn.execute(
+            "SELECT room_id, title, paused, auto_budget, auto_used, updated_at FROM rooms WHERE room_id = ?",
+            (room_id,),
+        ).fetchone()
+
+    def _row_to_room(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "room_id": row["room_id"],
+            "title": row["title"],
+            "paused": bool(row["paused"]),
+            "auto_budget": int(row["auto_budget"]),
+            "auto_used": int(row["auto_used"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def _row_to_msg(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        return {
+            "id": int(row["id"]),
+            "room_id": row["room_id"],
+            "sender_id": row["sender_id"],
+            "sender_name": row["sender_name"],
+            "role": row["role"],
+            "content": row["content"],
+            "meta": meta,
+            "created_at": row["created_at"],
+        }
+
+    def _get_last_id_locked(self, room_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE room_id = ?",
+            (room_id,),
+        ).fetchone()
+        return int(row["max_id"]) if row else 0
+
+    def _get_presence_locked(self, room_id: str) -> list[dict[str, Any]]:
+        now_ts = time.time()
+        rows = self._conn.execute(
+            """
+            SELECT client_id, display_name, status, last_seen_ts, last_seen_at
+            FROM presence
+            WHERE room_id = ?
+            ORDER BY client_id ASC
+            """,
+            (room_id,),
+        ).fetchall()
+        peers: list[dict[str, Any]] = []
+        for r in rows:
+            age = max(0.0, now_ts - float(r["last_seen_ts"]))
+            peers.append(
+                {
+                    "client_id": r["client_id"],
+                    "display_name": r["display_name"],
+                    "status": r["status"] if age <= PRESENCE_TTL_SECONDS else "offline",
+                    "online": age <= PRESENCE_TTL_SECONDS,
+                    "last_seen_at": r["last_seen_at"],
+                    "idle_seconds": int(age),
+                }
+            )
+        return peers
+
+    def touch_presence(
+        self, room_id: str, client_id: str, display_name: str, status: str = "online"
+    ) -> None:
+        if not client_id or not SENDER_ID_RE.match(client_id):
+            return
+        with self._lock:
+            self._ensure_room_locked(room_id)
+            now_ts = time.time()
+            now_iso = utc_now_iso()
+            prev = self._conn.execute(
+                "SELECT status, display_name FROM presence WHERE room_id = ? AND client_id = ?",
+                (room_id, client_id),
+            ).fetchone()
+            self._conn.execute(
+                """
+                INSERT INTO presence(room_id, client_id, display_name, status, last_seen_ts, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id, client_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    status = excluded.status,
+                    last_seen_ts = excluded.last_seen_ts,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (room_id, client_id, display_name[:64] or client_id, status[:32], now_ts, now_iso),
+            )
+            self._conn.commit()
+            if prev is None or prev["status"] != status or prev["display_name"] != display_name:
+                self._notify_locked()
+
+    def list_rooms(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT room_id, title, paused, auto_budget, auto_used, updated_at FROM rooms ORDER BY room_id ASC"
+            ).fetchall()
+            return [self._row_to_room(r) for r in rows]
+
+    def get_state(self, room_id: str) -> dict[str, Any]:
+        with self._lock:
+            room = self._row_to_room(self._ensure_room_locked(room_id))
+            self._conn.commit()
+            return {
+                "room": room,
+                "last_id": self._get_last_id_locked(room_id),
+                "presence": self._get_presence_locked(room_id),
+                "seq": self._seq,
+            }
+
+    def list_messages(
+        self,
+        room_id: str,
+        after_id: int = 0,
+        limit: int = 100,
+        exclude_sender: str = "",
+    ) -> tuple[list[dict[str, Any]], int]:
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            self._ensure_room_locked(room_id)
+            if after_id <= 0:
+                if exclude_sender:
+                    rows = self._conn.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at
+                            FROM messages
+                            WHERE room_id = ? AND sender_id != ?
+                            ORDER BY id DESC LIMIT ?
+                        ) ORDER BY id ASC
+                        """,
+                        (room_id, exclude_sender, limit),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT * FROM (
+                            SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at
+                            FROM messages
+                            WHERE room_id = ?
+                            ORDER BY id DESC LIMIT ?
+                        ) ORDER BY id ASC
+                        """,
+                        (room_id, limit),
+                    ).fetchall()
+            else:
+                if exclude_sender:
+                    rows = self._conn.execute(
+                        """
+                        SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at
+                        FROM messages
+                        WHERE room_id = ? AND id > ? AND sender_id != ?
+                        ORDER BY id ASC LIMIT ?
+                        """,
+                        (room_id, after_id, exclude_sender, limit),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at
+                        FROM messages
+                        WHERE room_id = ? AND id > ?
+                        ORDER BY id ASC LIMIT ?
+                        """,
+                        (room_id, after_id, limit),
+                    ).fetchall()
+            last_id = self._get_last_id_locked(room_id)
+            return [self._row_to_msg(r) for r in rows], last_id
+
+    def post_message(
+        self,
+        room_id: str,
+        sender_id: str,
+        sender_name: str,
+        role: str,
+        content: str,
+        meta: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> tuple[bool, dict[str, Any]]:
+        content_clean = content.strip()
+        if not content_clean:
+            return False, {"error": "empty_content", "message": "Message content cannot be empty."}
+        if len(content_clean) > MAX_CONTENT_LEN:
+            return False, {
+                "error": "content_too_long",
+                "message": f"Message exceeds {MAX_CONTENT_LEN} characters.",
+            }
+        if not SENDER_ID_RE.match(sender_id):
+            return False, {"error": "invalid_sender", "message": "Invalid sender_id format."}
+        if role not in VALID_ROLES:
+            return False, {"error": "invalid_role", "message": "Role must be agent, master, or system."}
+
+        with self._lock:
+            room_row = self._ensure_room_locked(room_id)
+            paused = bool(room_row["paused"])
+            budget = int(room_row["auto_budget"])
+            used = int(room_row["auto_used"])
+            now_iso = utc_now_iso()
+            now_ts = time.time()
+
+            if role == "agent" and paused and not force:
+                return False, {
+                    "error": "room_paused",
+                    "message": "Room is paused (budget reached or paused by master).",
+                    "room": self._row_to_room(room_row),
+                }
+
+            meta_str = json.dumps(meta or {}, ensure_ascii=False)
+            cur = self._conn.execute(
+                """
+                INSERT INTO messages(room_id, sender_id, sender_name, role, content, meta_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (room_id, sender_id, sender_name[:64] or sender_id, role, content_clean, meta_str, now_iso),
+            )
+            msg_id = int(cur.lastrowid)
+
+            budget_reached = False
+            if role == "master":
+                # Master speaking automatically resumes and refreshes auto turn budget.
+                paused = False
+                used = 0
+            elif role == "agent":
+                used += 1
+                if budget > 0 and used >= budget:
+                    paused = True
+                    budget_reached = True
+
+            self._conn.execute(
+                "UPDATE rooms SET paused = ?, auto_used = ?, updated_at = ? WHERE room_id = ?",
+                (1 if paused else 0, used, now_iso, room_id),
+            )
+
+            if role == "agent":
+                self._conn.execute(
+                    """
+                    INSERT INTO presence(room_id, client_id, display_name, status, last_seen_ts, last_seen_at)
+                    VALUES (?, ?, ?, 'online', ?, ?)
+                    ON CONFLICT(room_id, client_id) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        status = 'online',
+                        last_seen_ts = excluded.last_seen_ts,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (room_id, sender_id, sender_name[:64] or sender_id, now_ts, now_iso),
+                )
+
+            msg_row = self._conn.execute(
+                "SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at FROM messages WHERE id = ?",
+                (msg_id,),
+            ).fetchone()
+            updated_room = self._row_to_room(self._ensure_room_locked(room_id))
+            self._conn.commit()
+            self._notify_locked()
+            return True, {
+                "message": self._row_to_msg(msg_row),
+                "room": updated_room,
+                "budget_reached": budget_reached,
+                "last_id": msg_id,
+            }
+
+    def control_room(
+        self, room_id: str, action: str, amount: int | None = None, budget: int | None = None
+    ) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            row = self._ensure_room_locked(room_id)
+            paused = bool(row["paused"])
+            cur_budget = int(row["auto_budget"])
+            cur_used = int(row["auto_used"])
+            now_iso = utc_now_iso()
+
+            if action == "pause":
+                paused = True
+            elif action == "resume":
+                paused = False
+                if cur_budget > 0 and cur_used >= cur_budget:
+                    cur_used = 0
+            elif action == "grant":
+                delta = max(1, min(int(amount or 10), 200))
+                if cur_budget == 0:
+                    paused = False
+                else:
+                    cur_budget = max(cur_used, cur_budget) + delta
+                    paused = False
+            elif action == "set_budget":
+                if budget is None or int(budget) < 0:
+                    return False, {"error": "invalid_budget", "message": "budget must be >= 0 (0 = unlimited)."}
+                cur_budget = min(int(budget), 500)
+                cur_used = 0
+                paused = False
+            elif action == "clear":
+                self._conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
+                cur_used = 0
+                paused = False
+            else:
+                return False, {"error": "invalid_action", "message": f"Unsupported action: {action}"}
+
+            self._conn.execute(
+                "UPDATE rooms SET paused = ?, auto_budget = ?, auto_used = ?, updated_at = ? WHERE room_id = ?",
+                (1 if paused else 0, cur_budget, cur_used, now_iso, room_id),
+            )
+            updated_room = self._row_to_room(self._ensure_room_locked(room_id))
+            self._conn.commit()
+            self._notify_locked()
+            return True, {
+                "room": updated_room,
+                "last_id": self._get_last_id_locked(room_id),
+                "presence": self._get_presence_locked(room_id),
+            }
+
+    def wait_for_messages(
+        self,
+        room_id: str,
+        after_id: int,
+        exclude_sender: str = "",
+        timeout: float = 50.0,
+        client_id: str = "",
+        display_name: str = "",
+    ) -> dict[str, Any]:
+        timeout = max(1.0, min(float(timeout), MAX_WAIT_SECONDS))
+        deadline = time.monotonic() + timeout
+
+        if client_id:
+            self.touch_presence(room_id, client_id, display_name or client_id, "listening")
+
+        with self._lock:
+            self._ensure_room_locked(room_id)
+            while True:
+                if exclude_sender:
+                    rows = self._conn.execute(
+                        """
+                        SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at
+                        FROM messages
+                        WHERE room_id = ? AND id > ? AND sender_id != ?
+                        ORDER BY id ASC LIMIT 50
+                        """,
+                        (room_id, after_id, exclude_sender),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at
+                        FROM messages
+                        WHERE room_id = ? AND id > ?
+                        ORDER BY id ASC LIMIT 50
+                        """,
+                        (room_id, after_id),
+                    ).fetchall()
+
+                if rows:
+                    room = self._row_to_room(self._ensure_room_locked(room_id))
+                    last_id = self._get_last_id_locked(room_id)
+                    return {
+                        "ok": True,
+                        "event": "messages",
+                        "messages": [self._row_to_msg(r) for r in rows],
+                        "last_id": last_id,
+                        "room": room,
+                        "presence": self._get_presence_locked(room_id),
+                    }
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    room = self._row_to_room(self._ensure_room_locked(room_id))
+                    last_id = self._get_last_id_locked(room_id)
+                    return {
+                        "ok": True,
+                        "event": "timeout",
+                        "messages": [],
+                        "last_id": last_id,
+                        "room": room,
+                        "presence": self._get_presence_locked(room_id),
+                    }
+
+                self._cond.wait(timeout=remaining)
+
+    def wait_seq_change(self, last_seq: int, timeout: float = 20.0) -> int:
+        with self._lock:
+            if self._seq == last_seq:
+                self._cond.wait(timeout=timeout)
+            return self._seq
+
+
+class SessionSigner:
+    """Stateless HMAC-SHA256 cookie signer (post-quantum safe symmetric MAC)."""
+
+    def __init__(self, secret_token: str) -> None:
+        self._secret = secret_token.encode("utf-8")
+
+    def verify_token(self, candidate: str) -> bool:
+        if not candidate:
+            return False
+        return hmac.compare_digest(candidate.encode("utf-8"), self._secret)
+
+    def make_cookie_value(self) -> str:
+        exp = int(time.time()) + SESSION_TTL_SECONDS
+        nonce = secrets.token_urlsafe(12)
+        payload = f"{exp}.{nonce}"
+        sig = hmac.new(self._secret, f"qsim-session:{payload}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{payload}.{sig}"
+
+    def verify_cookie_value(self, raw: str) -> bool:
+        parts = raw.split(".")
+        if len(parts) != 3:
+            return False
+        exp_str, nonce, sig = parts
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            return False
+        if exp < int(time.time()):
+            return False
+        payload = f"{exp_str}.{nonce}"
+        expected = hmac.new(self._secret, f"qsim-session:{payload}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+
+
+class RelayHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        store: RelayStore,
+        signer: SessionSigner,
+        web_dir: Path,
+    ) -> None:
+        super().__init__(server_address, RelayRequestHandler)
+        self.store = store
+        self.signer = signer
+        self.web_dir = web_dir
+
+
+class RelayRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write(f"[{utc_now_iso()}] {self.address_string()} {fmt % args}\n")
+
+    @property
+    def relay(self) -> RelayHTTPServer:
+        return self.server  # type: ignore[return-value]
+
+    def _is_https(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def _cookie_name(self) -> str:
+        return "__Secure-qsim_session" if self._is_https() else "qsim_session"
+
+    def _check_fetch_metadata(self) -> bool:
+        site = self.headers.get("Sec-Fetch-Site")
+        if not site:
+            return True
+        if site in {"same-origin", "same-site", "none"}:
+            return True
+        mode = self.headers.get("Sec-Fetch-Mode", "")
+        dest = self.headers.get("Sec-Fetch-Dest", "")
+        if site == "cross-site" and mode == "navigate" and self.command == "GET" and dest not in {"object", "embed"}:
+            return True
+        return False
+
+    def _is_authenticated(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            if self.relay.signer.verify_token(auth[7:].strip()):
+                return True
+        raw_cookie = self.headers.get("Cookie", "")
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return False
+            for name in ("__Secure-qsim_session", "qsim_session"):
+                morsel = jar.get(name)
+                if morsel and self.relay.signer.verify_cookie_value(morsel.value):
+                    return True
+        return False
+
+    def _send_common_security_headers(self, csp: str | None = None) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Vary", "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_common_security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> tuple[bool, dict[str, Any]]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return False, {"error": "invalid_content_length"}
+        if length <= 0 or length > 65536:
+            return False, {"error": "invalid_body_size"}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return False, {"error": "invalid_json"}
+        if not isinstance(data, dict):
+            return False, {"error": "expected_json_object"}
+        return True, data
+
+    def _serve_index(self) -> None:
+        index_path = self.relay.web_dir / "index.html"
+        if not index_path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "web_ui_missing"})
+            return
+        nonce = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        html = index_path.read_text(encoding="utf-8").replace("__CSP_NONCE__", nonce)
+        body = html.encode("utf-8")
+        csp = (
+            f"default-src 'self'; "
+            f"script-src 'nonce-{nonce}' 'strict-dynamic' 'self' 'report-sample'; "
+            f"style-src 'self'; "
+            f"img-src 'self' data:; "
+            f"connect-src 'self'; "
+            f"object-src 'none'; "
+            f"base-uri 'none'; "
+            f"frame-ancestors 'none'; "
+            f"form-action 'self'"
+        )
+        self.send_response(HTTPStatus.OK)
+        self._send_common_security_headers(csp=csp)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_asset(self, rel_name: str) -> None:
+        if "/" in rel_name or "\\" in rel_name or ".." in rel_name:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_asset"})
+            return
+        asset_path = self.relay.web_dir / rel_name
+        if not asset_path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "asset_not_found"})
+            return
+        body = asset_path.read_bytes()
+        if rel_name.endswith(".css"):
+            ctype = "text/css; charset=utf-8"
+        elif rel_name.endswith(".js"):
+            ctype = "application/javascript; charset=utf-8"
+        else:
+            ctype = mimetypes.guess_type(rel_name)[0] or "application/octet-stream"
+        self.send_response(HTTPStatus.OK)
+        self._send_common_security_headers()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_sse(self, room_id: str, after_id: int) -> None:
+        self.send_response(HTTPStatus.OK)
+        self._send_common_security_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def write_event(event_name: str, data: dict[str, Any]) -> bool:
+            chunk = f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return False
+
+        init_state = self.relay.store.get_state(room_id)
+        msgs, last_id = self.relay.store.list_messages(room_id, after_id=after_id, limit=150)
+        cursor_id = max(after_id, last_id)
+        last_seq = init_state["seq"]
+
+        if not write_event(
+            "init",
+            {
+                "room": init_state["room"],
+                "presence": init_state["presence"],
+                "messages": msgs,
+                "last_id": cursor_id,
+            },
+        ):
+            return
+
+        while True:
+            new_seq = self.relay.store.wait_seq_change(last_seq, timeout=20.0)
+            if new_seq == last_seq:
+                try:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
+                continue
+
+            last_seq = new_seq
+            new_msgs, latest_id = self.relay.store.list_messages(room_id, after_id=cursor_id, limit=100)
+            state = self.relay.store.get_state(room_id)
+            if latest_id < cursor_id:
+                # Room was cleared.
+                cursor_id = latest_id
+                if not write_event(
+                    "init",
+                    {
+                        "room": state["room"],
+                        "presence": state["presence"],
+                        "messages": [],
+                        "last_id": cursor_id,
+                    },
+                ):
+                    return
+                continue
+
+            if new_msgs:
+                cursor_id = max(cursor_id, int(new_msgs[-1]["id"]))
+                if not write_event("messages", {"messages": new_msgs, "last_id": cursor_id}):
+                    return
+            if not write_event(
+                "state",
+                {"room": state["room"], "presence": state["presence"], "last_id": cursor_id},
+            ):
+                return
+
+    def do_GET(self) -> None:
+        if not self._check_fetch_metadata():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "cross_site_forbidden"})
+            return
+
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/health":
+            self._send_json(HTTPStatus.OK, {"ok": True, "service": "qingshuang-im", "time": utc_now_iso()})
+            return
+        if path in {"/", "/index.html"}:
+            self._serve_index()
+            return
+        if path.startswith("/assets/"):
+            self._serve_asset(path[len("/assets/"):])
+            return
+        if path == "/api/auth/me":
+            self._send_json(HTTPStatus.OK, {"ok": True, "authenticated": self._is_authenticated()})
+            return
+
+        if not self._is_authenticated():
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
+            return
+
+        if path == "/api/rooms":
+            self._send_json(HTTPStatus.OK, {"ok": True, "rooms": self.relay.store.list_rooms()})
+            return
+
+        parts = [p for p in path.split("/") if p]
+        # /api/rooms/<room_id>/<action>
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms":
+            room_id, action = parts[2], parts[3]
+            if not ROOM_ID_RE.match(room_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+
+            if action == "state":
+                state = self.relay.store.get_state(room_id)
+                self._send_json(HTTPStatus.OK, {"ok": True, **state})
+                return
+
+            if action == "messages":
+                after_id = int(qs.get("after", ["0"])[0] or "0")
+                limit = int(qs.get("limit", ["100"])[0] or "100")
+                exclude_sender = qs.get("exclude_sender", [""])[0]
+                msgs, last_id = self.relay.store.list_messages(
+                    room_id, after_id=after_id, limit=limit, exclude_sender=exclude_sender
+                )
+                state = self.relay.store.get_state(room_id)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "messages": msgs,
+                        "last_id": last_id,
+                        "room": state["room"],
+                        "presence": state["presence"],
+                    },
+                )
+                return
+
+            if action == "wait":
+                after_id = int(qs.get("after", ["0"])[0] or "0")
+                timeout = float(qs.get("timeout", ["50"])[0] or "50")
+                exclude_sender = qs.get("exclude_sender", [""])[0]
+                client_id = qs.get("client_id", [""])[0]
+                display_name = qs.get("display_name", [""])[0]
+                result = self.relay.store.wait_for_messages(
+                    room_id=room_id,
+                    after_id=after_id,
+                    exclude_sender=exclude_sender,
+                    timeout=timeout,
+                    client_id=client_id,
+                    display_name=display_name,
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if action == "stream":
+                after_id = int(qs.get("after", ["0"])[0] or "0")
+                self._serve_sse(room_id, after_id)
+                return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+
+    def do_POST(self) -> None:
+        if not self._check_fetch_metadata():
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "cross_site_forbidden"})
+            return
+
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/auth/login":
+            ok, data = self._read_json_body()
+            if not ok:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
+                return
+            token = str(data.get("token", "")).strip()
+            if not self.relay.signer.verify_token(token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "invalid_token"})
+                return
+            cookie_val = self.relay.signer.make_cookie_value()
+            cname = self._cookie_name()
+            flags = f"{cname}={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
+            if self._is_https():
+                flags += "; Secure"
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "authenticated": True},
+                extra_headers=[("Set-Cookie", flags)],
+            )
+            return
+
+        if path == "/api/auth/logout":
+            cname = self._cookie_name()
+            flags = f"{cname}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            if self._is_https():
+                flags += "; Secure"
+            self._send_json(
+                HTTPStatus.OK,
+                {"ok": True, "authenticated": False},
+                extra_headers=[
+                    ("Set-Cookie", flags),
+                    ("Clear-Site-Data", '"cookies", "storage", "cache"'),
+                ],
+            )
+            return
+
+        if not self._is_authenticated():
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
+            return
+
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms":
+            room_id, action = parts[2], parts[3]
+            if not ROOM_ID_RE.match(room_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+
+            ok, data = self._read_json_body()
+            if not ok:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
+                return
+
+            if action == "messages":
+                sender_id = str(data.get("sender_id", "master")).strip()
+                sender_name = str(data.get("sender_name", sender_id)).strip()
+                role = str(data.get("role", "master")).strip()
+                content = str(data.get("content", ""))
+                meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+                force = bool(data.get("force", False))
+                ok_post, res = self.relay.store.post_message(
+                    room_id=room_id,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    role=role,
+                    content=content,
+                    meta=meta,
+                    force=force,
+                )
+                if not ok_post:
+                    status = HTTPStatus.CONFLICT if res.get("error") == "room_paused" else HTTPStatus.BAD_REQUEST
+                    self._send_json(status, {"ok": False, **res})
+                    return
+                self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
+                return
+
+            if action == "control":
+                ctrl_action = str(data.get("action", "")).strip()
+                amount = data.get("amount")
+                budget = data.get("budget")
+                ok_ctrl, res = self.relay.store.control_room(
+                    room_id=room_id, action=ctrl_action, amount=amount, budget=budget
+                )
+                if not ok_ctrl:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **res})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                return
+
+            if action == "presence":
+                client_id = str(data.get("client_id", "")).strip()
+                display_name = str(data.get("display_name", client_id)).strip()
+                status_val = str(data.get("status", "online")).strip()
+                self.relay.store.touch_presence(room_id, client_id, display_name, status_val)
+                self._send_json(HTTPStatus.OK, {"ok": True, **self.relay.store.get_state(room_id)})
+                return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+
+
+def create_server(
+    host: str,
+    port: int,
+    db_path: Path,
+    token: str,
+    web_dir: Path = WEB_DIR,
+) -> RelayHTTPServer:
+    store = RelayStore(db_path)
+    signer = SessionSigner(token)
+    return RelayHTTPServer((host, port), store=store, signer=signer, web_dir=web_dir)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="QingShuang_IM relay server")
+    parser.add_argument("--host", default=os.environ.get("QINGSHUANG_IM_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("QINGSHUANG_IM_PORT", "18765")))
+    parser.add_argument(
+        "--db",
+        default=os.environ.get("QINGSHUANG_IM_DB", str(REPO_ROOT / "data" / "relay.db")),
+    )
+    parser.add_argument("--token", default=os.environ.get("QINGSHUANG_IM_TOKEN", ""))
+    args = parser.parse_args()
+
+    token = args.token.strip()
+    if len(token) < 12:
+        sys.stderr.write("ERROR: QINGSHUANG_IM_TOKEN (or --token) must be at least 12 characters.\n")
+        return 2
+
+    httpd = create_server(args.host, args.port, Path(args.db), token)
+    sys.stderr.write(f"QingShuang_IM listening on http://{args.host}:{args.port} (db={args.db})\n")
+
+    def _shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        httpd.store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

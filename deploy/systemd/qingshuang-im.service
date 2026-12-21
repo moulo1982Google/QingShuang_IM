@@ -1,0 +1,16 @@
+[Unit]
+Description=QingShuang_IM Dual-Terminal Relay Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/qingshuang-im
+EnvironmentFile=/etc/qingshuang-im/relay.env
+ExecStart=/usr/bin/python3 /opt/qingshuang-im/server/relay_server.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

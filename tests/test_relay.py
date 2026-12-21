@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Automated tests for QingShuang_IM relay server and CLI client."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "server"))
+
+import relay_server  # noqa: E402
+
+TEST_TOKEN = "unit-test-secret-token-2026-qsim"
+
+
+class RelayServerTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmpdir.name) / "test_relay.db"
+        self.httpd = relay_server.create_server("127.0.0.1", 0, self.db_path, TEST_TOKEN)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.httpd.store.close()
+        self.thread.join(timeout=3)
+        self._tmpdir.cleanup()
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        headers: dict[str, str] | None = None,
+        auth: bool = True,
+    ) -> tuple[int, dict[str, str], bytes]:
+        hdrs = dict(headers or {})
+        if auth and "Authorization" not in hdrs and "Cookie" not in hdrs:
+            hdrs["Authorization"] = f"Bearer {TEST_TOKEN}"
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, dict(err.headers.items()), err.read()
+
+    def test_health_and_csp_index(self) -> None:
+        status, _, raw = self._req("GET", "/health", auth=False)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        status, hdrs, raw = self._req("GET", "/", auth=False)
+        self.assertEqual(status, 200)
+        html = raw.decode("utf-8")
+        self.assertNotIn("__CSP_NONCE__", html)
+        self.assertIn("nonce-", hdrs.get("Content-Security-Policy", ""))
+        self.assertEqual(hdrs.get("X-Frame-Options"), "DENY")
+        self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+
+    def test_auth_and_fetch_metadata_guard(self) -> None:
+        status, _, _ = self._req("GET", "/api/rooms/east-wing/state", auth=False)
+        self.assertEqual(status, 401)
+
+        status, _, _ = self._req(
+            "GET",
+            "/api/rooms/east-wing/state",
+            headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"},
+        )
+        self.assertEqual(status, 403)
+
+        # Cookie login -> authenticated -> logout with Clear-Site-Data
+        status, hdrs, _ = self._req("POST", "/api/auth/login", body={"token": "wrong"}, auth=False)
+        self.assertEqual(status, 401)
+
+        status, hdrs, _ = self._req("POST", "/api/auth/login", body={"token": TEST_TOKEN}, auth=False)
+        self.assertEqual(status, 200)
+        set_cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", set_cookie)
+        cookie_pair = set_cookie.split(";", 1)[0]
+
+        status, _, raw = self._req("GET", "/api/auth/me", headers={"Cookie": cookie_pair}, auth=False)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["authenticated"])
+
+        status, hdrs, _ = self._req("POST", "/api/auth/logout", headers={"Cookie": cookie_pair}, auth=False)
+        self.assertEqual(status, 200)
+        self.assertIn('"cookies"', hdrs.get("Clear-Site-Data", ""))
+
+    def test_budget_gate_and_master_resume(self) -> None:
+        status, _, _ = self._req(
+            "POST", "/api/rooms/east-wing/control", body={"action": "set_budget", "budget": 2}
+        )
+        self.assertEqual(status, 200)
+
+        for idx in range(2):
+            status, _, raw = self._req(
+                "POST",
+                "/api/rooms/east-wing/messages",
+                body={
+                    "sender_id": "qingshuang-home",
+                    "sender_name": "家里青霜",
+                    "role": "agent",
+                    "content": f"msg {idx}",
+                },
+            )
+            self.assertEqual(status, 201)
+            payload = json.loads(raw)
+            self.assertEqual(payload["budget_reached"], idx == 1)
+
+        # Third agent message must be blocked while paused
+        status, _, raw = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={
+                "sender_id": "qingshuang-office",
+                "sender_name": "公司青霜",
+                "role": "agent",
+                "content": "should be paused",
+            },
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(json.loads(raw)["error"], "room_paused")
+
+        # Master speaking resets auto_used and unpauses
+        status, _, raw = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={
+                "sender_id": "master",
+                "sender_name": "相公",
+                "role": "master",
+                "content": "继续聊吧",
+            },
+        )
+        self.assertEqual(status, 201)
+        room = json.loads(raw)["room"]
+        self.assertFalse(room["paused"])
+        self.assertEqual(room["auto_used"], 0)
+
+    def test_concurrent_long_poll_instant_wakeup(self) -> None:
+        result_box: dict = {}
+
+        def waiter() -> None:
+            t0 = time.monotonic()
+            status, _, raw = self._req(
+                "GET",
+                "/api/rooms/east-wing/wait?after=0&exclude_sender=qingshuang-home&timeout=10&client_id=qingshuang-home&display_name=Home",
+            )
+            result_box["elapsed"] = time.monotonic() - t0
+            result_box["status"] = status
+            result_box["data"] = json.loads(raw)
+
+        wt = threading.Thread(target=waiter, daemon=True)
+        wt.start()
+        time.sleep(0.15)
+
+        # Own message should NOT wake up home waiter
+        self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={
+                "sender_id": "qingshuang-home",
+                "sender_name": "家里青霜",
+                "role": "agent",
+                "content": "self message",
+            },
+        )
+        time.sleep(0.15)
+        self.assertTrue(wt.is_alive())
+
+        # Peer message MUST wake up home waiter immediately
+        self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={
+                "sender_id": "qingshuang-office",
+                "sender_name": "公司青霜",
+                "role": "agent",
+                "content": "劳逸不均，大驳！",
+            },
+        )
+        wt.join(timeout=3)
+        self.assertFalse(wt.is_alive())
+        self.assertEqual(result_box["status"], 200)
+        self.assertEqual(result_box["data"]["event"], "messages")
+        self.assertEqual(result_box["data"]["messages"][0]["content"], "劳逸不均，大驳！")
+        self.assertLess(result_box["elapsed"], 2.0)
+
+    def test_cli_end_to_end(self) -> None:
+        cli = str(REPO_ROOT / "client" / "qsim_cli.py")
+        cfg_file = str(Path(self._tmpdir.name) / "cli_cfg.json")
+
+        cp = subprocess.run(
+            [
+                sys.executable,
+                cli,
+                "--config",
+                cfg_file,
+                "config-set",
+                "--url",
+                self.base_url,
+                "--token",
+                TEST_TOKEN,
+                "--sender",
+                "qingshuang-home",
+                "--name",
+                "家里青霜",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Saved QingShuang_IM config", cp.stdout)
+
+        cp_send = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "send", "午安，公司那头还好吗？"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("SENT id=1", cp_send.stdout)
+
+        cp_read = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "read"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("午安，公司那头还好吗？", cp_read.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
