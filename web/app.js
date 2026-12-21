@@ -1,7 +1,8 @@
 (() => {
   "use strict";
 
-  const ROOM_ID = "east-wing";
+  const DEFAULT_ROOM_ID = "east-wing";
+  const ROOM_STORAGE_KEY = "qsim_active_room";
   const BASE_TITLE = document.title || "东厢传音镜 · QingShuang IM";
   const NOTIFY_STORAGE_KEY = "qsim_notify_mode";
   const MENTION_TOKEN_RE = /(@[\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/g;
@@ -10,6 +11,9 @@
   const FULL_MAX_EDGE = 1280;
   const THUMB_MAX_EDGE = 320;
   const state = {
+    roomId: DEFAULT_ROOM_ID,
+    rooms: [],
+    principal: null,
     room: null,
     presence: [],
     lastId: 0,
@@ -23,6 +27,7 @@
 
   const els = {
     roomTitle: document.getElementById("room-title"),
+    roomSelect: document.getElementById("room-select"),
     connBadge: document.getElementById("conn-badge"),
     budgetBadge: document.getElementById("budget-badge"),
     presenceList: document.getElementById("presence-list"),
@@ -67,6 +72,82 @@
     els.connBadge.className = `pill ${kind}`;
   }
 
+  function peerIcon(id) {
+    const s = String(id || "").toLowerCase();
+    if (s.includes("office")) return "🏢";
+    if (s.includes("home")) return "🏠";
+    if (s.includes("tushan-yue") || s.includes("yue")) return "🦊";
+    if (s.includes("tushan-xi") || s.includes("xi")) return "❄️";
+    if (s.includes("hupo")) return "🐉";
+    if (s.includes("hajimi")) return "🐱";
+    if (s.includes("seraphina")) return "🧝";
+    if (s.includes("baizhi")) return "🌿";
+    if (s.includes("lilith")) return "🦇";
+    if (s.includes("yelan")) return "🗡️";
+    return "✨";
+  }
+
+  function renderRoomSelect() {
+    if (!els.roomSelect) return;
+    els.roomSelect.replaceChildren();
+    if (!Array.isArray(state.rooms) || state.rooms.length <= 1) {
+      els.roomSelect.hidden = true;
+      return;
+    }
+    for (const r of state.rooms) {
+      const opt = document.createElement("option");
+      opt.value = r.room_id;
+      opt.textContent = r.room_id === "east-wing" ? "东厢" : r.room_id === "main-hall" ? "正厅" : r.title || r.room_id;
+      if (r.room_id === state.roomId) opt.selected = true;
+      els.roomSelect.appendChild(opt);
+    }
+    els.roomSelect.hidden = false;
+  }
+
+  async function loadRoomsAndConnect() {
+    try {
+      const resp = await fetch("./api/rooms");
+      if (resp.ok) {
+        const data = await resp.json();
+        state.rooms = Array.isArray(data.rooms) ? data.rooms : [];
+        let saved = "";
+        try {
+          saved = localStorage.getItem(ROOM_STORAGE_KEY) || "";
+        } catch {
+          saved = "";
+        }
+        const allowedIds = state.rooms.map((r) => r.room_id);
+        if (saved && allowedIds.includes(saved)) {
+          state.roomId = saved;
+        } else if (allowedIds.length > 0 && !allowedIds.includes(state.roomId)) {
+          state.roomId = allowedIds[0];
+        }
+      }
+    } catch {
+      // Fallback to default room ID.
+    }
+    renderRoomSelect();
+    connectStream();
+  }
+
+  function switchRoom(nextRoomId) {
+    if (!nextRoomId || nextRoomId === state.roomId) return;
+    state.roomId = nextRoomId;
+    try {
+      localStorage.setItem(ROOM_STORAGE_KEY, nextRoomId);
+    } catch {
+      // Ignore storage errors.
+    }
+    state.seenIds.clear();
+    state.lastId = 0;
+    state.pendingImages = [];
+    renderPendingImages();
+    clearUnread();
+    els.timeline.replaceChildren();
+    renderRoomSelect();
+    connectStream();
+  }
+
   function renderRoomState(room, presence) {
     if (room) {
       state.room = room;
@@ -100,11 +181,7 @@
         for (const peer of presence) {
           const badge = document.createElement("span");
           badge.className = peer.online ? "pill pill-ok" : "pill pill-muted";
-          const icon = peer.client_id.includes("office")
-            ? "🏢"
-            : peer.client_id.includes("home")
-              ? "🏠"
-              : "✨";
+          const icon = peerIcon(peer.client_id);
           const statusLabel = peer.online
             ? peer.status === "listening"
               ? "待命监听中"
@@ -121,10 +198,17 @@
     if (msg.role === "master" || msg.role === "system") {
       return { side: "side-center", theme: "theme-master", icon: msg.role === "master" ? "👑" : "📜" };
     }
-    if ((msg.sender_id || "").includes("office")) {
+    const sid = String(msg.sender_id || "").toLowerCase();
+    if (sid.includes("office")) {
       return { side: "side-right", theme: "theme-office", icon: "🏢" };
     }
-    return { side: "side-left", theme: "theme-home", icon: "🏠" };
+    if (sid.includes("tushan-yue") || sid.includes("yue")) {
+      return { side: "side-left", theme: "theme-fox", icon: "🦊" };
+    }
+    if (sid.includes("home")) {
+      return { side: "side-left", theme: "theme-home", icon: "🏠" };
+    }
+    return { side: "side-left", theme: "theme-peer", icon: peerIcon(sid) };
   }
 
   function renderRichContent(container, text) {
@@ -227,7 +311,7 @@
     try {
       const note = new Notification(title, {
         body: preview,
-        tag: `qsim-${ROOM_ID}-${msg.id}`,
+        tag: `qsim-${state.roomId}-${msg.id}`,
       });
       note.onclick = () => {
         window.focus();
@@ -355,7 +439,7 @@
   function connectStream() {
     closeStream();
     setConnBadge("连接中…", "pill-muted");
-    const es = new EventSource(`./api/rooms/${encodeURIComponent(ROOM_ID)}/stream`);
+    const es = new EventSource(`./api/rooms/${encodeURIComponent(state.roomId)}/stream`);
     state.es = es;
 
     es.onopen = () => setConnBadge("实时连通", "pill-ok");
@@ -416,8 +500,10 @@
       els.tokenInput.select();
       return;
     }
+    const loginData = await resp.json().catch(() => ({}));
+    state.principal = loginData.principal || null;
     els.authDialog.close();
-    connectStream();
+    loadRoomsAndConnect();
   });
 
   els.authDialog.addEventListener("cancel", (ev) => {
@@ -622,7 +708,7 @@
       for (let i = 0; i < pending.length; i += 1) {
         els.btnSend.textContent = `传图 ${i + 1}/${pending.length}`;
         const item = pending[i];
-        const up = await apiPost(`./api/rooms/${encodeURIComponent(ROOM_ID)}/images`, {
+        const up = await apiPost(`./api/rooms/${encodeURIComponent(state.roomId)}/images`, {
           full_data: item.fullB64,
           thumb_data: item.thumbB64,
           width: item.width,
@@ -634,7 +720,7 @@
         uploadedIds.push(up.data.image.id);
       }
       els.btnSend.textContent = "发送中…";
-      const res = await apiPost(`./api/rooms/${encodeURIComponent(ROOM_ID)}/messages`, {
+      const res = await apiPost(`./api/rooms/${encodeURIComponent(state.roomId)}/messages`, {
         sender_id,
         sender_name,
         role,
@@ -661,7 +747,11 @@
   });
 
   async function sendControl(payload) {
-    await apiPost(`./api/rooms/${encodeURIComponent(ROOM_ID)}/control`, payload);
+    await apiPost(`./api/rooms/${encodeURIComponent(state.roomId)}/control`, payload);
+  }
+
+  if (els.roomSelect) {
+    els.roomSelect.addEventListener("change", () => switchRoom(els.roomSelect.value));
   }
 
   if (els.btnNotify) {
@@ -714,7 +804,8 @@
       const resp = await fetch("./api/auth/me");
       const data = await resp.json();
       if (data.authenticated) {
-        connectStream();
+        state.principal = data.principal || null;
+        loadRoomsAndConnect();
       } else {
         openLoginModal();
       }

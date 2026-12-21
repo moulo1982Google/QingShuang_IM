@@ -27,6 +27,8 @@ from urllib.parse import parse_qs, urlparse
 
 DEFAULT_ROOM_ID = "east-wing"
 DEFAULT_ROOM_TITLE = "东厢传音镜 · 双机清谈"
+MAIN_HALL_ROOM_ID = "main-hall"
+MAIN_HALL_ROOM_TITLE = "霜印正厅 · 众人清谈"
 DEFAULT_AUTO_BUDGET = 10
 MAX_CONTENT_LEN = 16000
 MAX_WAIT_SECONDS = 120.0
@@ -136,6 +138,7 @@ class RelayStore:
                 """
             )
             self._ensure_room_locked(DEFAULT_ROOM_ID, DEFAULT_ROOM_TITLE)
+            self._ensure_room_locked(MAIN_HALL_ROOM_ID, MAIN_HALL_ROOM_TITLE)
             self._conn.commit()
 
     def close(self) -> None:
@@ -154,7 +157,13 @@ class RelayStore:
         if row is not None:
             return row
         now = utc_now_iso()
-        room_title = title or (DEFAULT_ROOM_TITLE if room_id == DEFAULT_ROOM_ID else room_id)
+        room_title = title or (
+            DEFAULT_ROOM_TITLE
+            if room_id == DEFAULT_ROOM_ID
+            else MAIN_HALL_ROOM_TITLE
+            if room_id == MAIN_HALL_ROOM_ID
+            else room_id
+        )
         self._conn.execute(
             "INSERT INTO rooms(room_id, title, paused, auto_budget, auto_used, updated_at) VALUES (?, ?, 0, ?, 0, ?)",
             (room_id, room_title, DEFAULT_AUTO_BUDGET, now),
@@ -709,37 +718,112 @@ class RelayStore:
 
 
 class SessionSigner:
-    """Stateless HMAC-SHA256 cookie signer (post-quantum safe symmetric MAC)."""
+    """Stateless HMAC-SHA256 cookie signer with optional per-token room/sender scopes."""
 
-    def __init__(self, secret_token: str) -> None:
+    def __init__(self, secret_token: str, token_policies: dict[str, dict[str, Any]] | None = None) -> None:
         self._secret = secret_token.encode("utf-8")
+        self._policies: dict[str, dict[str, Any]] = {}
+        self._by_id: dict[str, dict[str, Any]] = {}
+
+        # Primary token is always full admin for seamless backward compatibility.
+        self._register_policy(
+            secret_token,
+            {
+                "name": "admin",
+                "allowed_rooms": ["*"],
+                "allowed_senders": ["*"],
+                "can_control": True,
+                "is_admin": True,
+            },
+        )
+        for tok, spec in (token_policies or {}).items():
+            tok_clean = str(tok).strip()
+            if len(tok_clean) < 12 or not isinstance(spec, dict):
+                continue
+            self._register_policy(tok_clean, spec)
+
+    def _register_policy(self, token: str, spec: dict[str, Any]) -> None:
+        pid = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        allowed_rooms = [str(r).strip() for r in (spec.get("allowed_rooms") or ["*"]) if str(r).strip()]
+        allowed_senders = [str(s).strip() for s in (spec.get("allowed_senders") or ["*"]) if str(s).strip()]
+        entry = {
+            "id": pid,
+            "name": str(spec.get("name") or pid)[:48],
+            "allowed_rooms": allowed_rooms or [],
+            "allowed_senders": allowed_senders or [],
+            "can_control": bool(spec.get("can_control", False)),
+            "is_admin": bool(spec.get("is_admin", False)),
+            "_token_bytes": token.encode("utf-8"),
+        }
+        self._policies[pid] = entry
+        self._by_id[pid] = entry
+
+    @staticmethod
+    def public_principal(principal: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "name": principal["name"],
+            "allowed_rooms": list(principal["allowed_rooms"]),
+            "allowed_senders": list(principal["allowed_senders"]),
+            "can_control": bool(principal["can_control"]),
+            "is_admin": bool(principal["is_admin"]),
+        }
+
+    @staticmethod
+    def can_access_room(principal: dict[str, Any], room_id: str) -> bool:
+        allowed = principal.get("allowed_rooms") or []
+        return "*" in allowed or room_id in allowed
+
+    @staticmethod
+    def can_send_as(principal: dict[str, Any], sender_id: str) -> bool:
+        allowed = principal.get("allowed_senders") or []
+        return "*" in allowed or sender_id in allowed
+
+    def authenticate_token(self, candidate: str) -> dict[str, Any] | None:
+        if not candidate:
+            return None
+        cand_bytes = candidate.encode("utf-8")
+        matched: dict[str, Any] | None = None
+        for entry in self._policies.values():
+            if hmac.compare_digest(cand_bytes, entry["_token_bytes"]):
+                matched = entry
+        return matched
 
     def verify_token(self, candidate: str) -> bool:
-        if not candidate:
-            return False
-        return hmac.compare_digest(candidate.encode("utf-8"), self._secret)
+        return self.authenticate_token(candidate) is not None
 
-    def make_cookie_value(self) -> str:
+    def make_cookie_value(self, principal: dict[str, Any] | None = None) -> str:
+        pid = principal["id"] if principal else next(iter(self._policies))
         exp = int(time.time()) + SESSION_TTL_SECONDS
         nonce = secrets.token_urlsafe(12)
-        payload = f"{exp}.{nonce}"
+        payload = f"{exp}.{nonce}.{pid}"
         sig = hmac.new(self._secret, f"qsim-session:{payload}".encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
-    def verify_cookie_value(self, raw: str) -> bool:
+    def authenticate_cookie_value(self, raw: str) -> dict[str, Any] | None:
         parts = raw.split(".")
-        if len(parts) != 3:
-            return False
-        exp_str, nonce, sig = parts
+        if len(parts) == 3:
+            # Legacy cookie signed before scoped tokens -> treat as primary admin.
+            exp_str, nonce, sig = parts
+            pid = hashlib.sha256(self._secret).hexdigest()[:16]
+            payload = f"{exp_str}.{nonce}"
+        elif len(parts) == 4:
+            exp_str, nonce, pid, sig = parts
+            payload = f"{exp_str}.{nonce}.{pid}"
+        else:
+            return None
         try:
             exp = int(exp_str)
         except ValueError:
-            return False
+            return None
         if exp < int(time.time()):
-            return False
-        payload = f"{exp_str}.{nonce}"
+            return None
         expected = hmac.new(self._secret, f"qsim-session:{payload}".encode("utf-8"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, expected)
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return self._by_id.get(pid)
+
+    def verify_cookie_value(self, raw: str) -> bool:
+        return self.authenticate_cookie_value(raw) is not None
 
 
 class RelayHTTPServer(ThreadingHTTPServer):
@@ -787,23 +871,29 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             return True
         return False
 
-    def _is_authenticated(self) -> bool:
+    def _get_principal(self) -> dict[str, Any] | None:
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
-            if self.relay.signer.verify_token(auth[7:].strip()):
-                return True
+            principal = self.relay.signer.authenticate_token(auth[7:].strip())
+            if principal is not None:
+                return principal
         raw_cookie = self.headers.get("Cookie", "")
         if raw_cookie:
             jar = SimpleCookie()
             try:
                 jar.load(raw_cookie)
             except Exception:
-                return False
+                return None
             for name in ("__Secure-qsim_session", "qsim_session"):
                 morsel = jar.get(name)
-                if morsel and self.relay.signer.verify_cookie_value(morsel.value):
-                    return True
-        return False
+                if morsel:
+                    principal = self.relay.signer.authenticate_cookie_value(morsel.value)
+                    if principal is not None:
+                        return principal
+        return None
+
+    def _is_authenticated(self) -> bool:
+        return self._get_principal() is not None
 
     def _send_common_security_headers(self, csp: str | None = None) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -991,15 +1081,25 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self._serve_asset(path[len("/assets/"):])
             return
         if path == "/api/auth/me":
-            self._send_json(HTTPStatus.OK, {"ok": True, "authenticated": self._is_authenticated()})
+            principal = self._get_principal()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "authenticated": principal is not None,
+                    "principal": SessionSigner.public_principal(principal) if principal else None,
+                },
+            )
             return
 
-        if not self._is_authenticated():
+        principal = self._get_principal()
+        if principal is None:
             self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return
 
         if path == "/api/rooms":
-            self._send_json(HTTPStatus.OK, {"ok": True, "rooms": self.relay.store.list_rooms()})
+            rooms = [r for r in self.relay.store.list_rooms() if SessionSigner.can_access_room(principal, r["room_id"])]
+            self._send_json(HTTPStatus.OK, {"ok": True, "rooms": rooms})
             return
 
         parts = [p for p in path.split("/") if p]
@@ -1008,6 +1108,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             room_id, img_id, variant = parts[2], parts[4], parts[5]
             if not ROOM_ID_RE.match(room_id):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+            if not SessionSigner.can_access_room(principal, room_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "room_forbidden"})
                 return
             found = self.relay.store.get_image_file(room_id, img_id, variant)
             if found is None:
@@ -1029,6 +1132,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             room_id, action = parts[2], parts[3]
             if not ROOM_ID_RE.match(room_id):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+            if not SessionSigner.can_access_room(principal, room_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "room_forbidden"})
                 return
 
             if action == "state":
@@ -1094,17 +1200,18 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
                 return
             token = str(data.get("token", "")).strip()
-            if not self.relay.signer.verify_token(token):
+            principal = self.relay.signer.authenticate_token(token)
+            if principal is None:
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "invalid_token"})
                 return
-            cookie_val = self.relay.signer.make_cookie_value()
+            cookie_val = self.relay.signer.make_cookie_value(principal)
             cname = self._cookie_name()
             flags = f"{cname}={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}"
             if self._is_https():
                 flags += "; Secure"
             self._send_json(
                 HTTPStatus.OK,
-                {"ok": True, "authenticated": True},
+                {"ok": True, "authenticated": True, "principal": SessionSigner.public_principal(principal)},
                 extra_headers=[("Set-Cookie", flags)],
             )
             return
@@ -1124,7 +1231,8 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if not self._is_authenticated():
+        principal = self._get_principal()
+        if principal is None:
             self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return
 
@@ -1133,6 +1241,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             room_id, action = parts[2], parts[3]
             if not ROOM_ID_RE.match(room_id):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+            if not SessionSigner.can_access_room(principal, room_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "room_forbidden"})
                 return
 
             if action == "images":
@@ -1168,6 +1279,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
 
             if action == "messages":
                 sender_id = str(data.get("sender_id", "master")).strip()
+                if not SessionSigner.can_send_as(principal, sender_id):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "sender_forbidden"})
+                    return
                 sender_name = str(data.get("sender_name", sender_id)).strip()
                 role = str(data.get("role", "master")).strip()
                 content = str(data.get("content", ""))
@@ -1192,6 +1306,9 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if action == "control":
+                if not principal.get("can_control"):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "control_forbidden"})
+                    return
                 ctrl_action = str(data.get("action", "")).strip()
                 amount = data.get("amount")
                 budget = data.get("budget")
@@ -1215,6 +1332,15 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
 
+def load_token_policies(tokens_file: Path | None) -> dict[str, dict[str, Any]]:
+    if tokens_file is None or not tokens_file.is_file():
+        return {}
+    raw = json.loads(tokens_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("tokens file must contain a JSON object mapping token -> policy")
+    return raw
+
+
 def create_server(
     host: str,
     port: int,
@@ -1223,9 +1349,10 @@ def create_server(
     web_dir: Path = WEB_DIR,
     uploads_dir: Path | None = None,
     upload_quota_mb: int = DEFAULT_UPLOAD_QUOTA_MB,
+    token_policies: dict[str, dict[str, Any]] | None = None,
 ) -> RelayHTTPServer:
     store = RelayStore(db_path, uploads_dir=uploads_dir, upload_quota_mb=upload_quota_mb)
-    signer = SessionSigner(token)
+    signer = SessionSigner(token, token_policies=token_policies)
     return RelayHTTPServer((host, port), store=store, signer=signer, web_dir=web_dir)
 
 
@@ -1246,6 +1373,10 @@ def main() -> int:
         type=int,
         default=int(os.environ.get("QINGSHUANG_IM_UPLOAD_QUOTA_MB", str(DEFAULT_UPLOAD_QUOTA_MB))),
     )
+    parser.add_argument(
+        "--tokens-file",
+        default=os.environ.get("QINGSHUANG_IM_TOKENS_FILE", ""),
+    )
     parser.add_argument("--token", default=os.environ.get("QINGSHUANG_IM_TOKEN", ""))
     args = parser.parse_args()
 
@@ -1255,6 +1386,8 @@ def main() -> int:
         return 2
 
     uploads_path = Path(args.uploads_dir) if args.uploads_dir.strip() else None
+    tokens_path = Path(args.tokens_file) if args.tokens_file.strip() else None
+    token_policies = load_token_policies(tokens_path)
     httpd = create_server(
         args.host,
         args.port,
@@ -1262,9 +1395,11 @@ def main() -> int:
         token,
         uploads_dir=uploads_path,
         upload_quota_mb=args.upload_quota_mb,
+        token_policies=token_policies,
     )
     sys.stderr.write(
-        f"QingShuang_IM listening on http://{args.host}:{args.port} (db={args.db}, uploads={httpd.store.uploads_dir}, quota_mb={args.upload_quota_mb})\n"
+        f"QingShuang_IM listening on http://{args.host}:{args.port} "
+        f"(db={args.db}, uploads={httpd.store.uploads_dir}, quota_mb={args.upload_quota_mb}, scoped_tokens={len(token_policies)})\n"
     )
 
     def _shutdown(_signum: int, _frame: Any) -> None:

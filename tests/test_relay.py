@@ -249,6 +249,95 @@ class RelayServerTestCase(unittest.TestCase):
         )
         self.assertIn("午安，公司那头还好吗？", cp_read.stdout)
 
+    def test_scoped_tokens_room_and_sender_isolation(self) -> None:
+        fox_token = "tushan-yue-scoped-token-2026-test"
+        tmp_dir = Path(self._tmpdir.name)
+        scoped_db = tmp_dir / "scoped.db"
+        srv = relay_server.create_server(
+            "127.0.0.1",
+            0,
+            scoped_db,
+            TEST_TOKEN,
+            token_policies={
+                fox_token: {
+                    "name": "tushan-yue",
+                    "allowed_rooms": ["main-hall"],
+                    "allowed_senders": ["tushan-yue"],
+                    "can_control": False,
+                }
+            },
+        )
+        port = srv.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        def call(method: str, path: str, tok: str, body: dict | None = None) -> tuple[int, dict]:
+            hdrs = {"Authorization": f"Bearer {tok}"}
+            raw = None
+            if body is not None:
+                raw = json.dumps(body).encode("utf-8")
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"{base}{path}", data=raw, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        try:
+            # Admin sees both east-wing and main-hall
+            st, data = call("GET", "/api/rooms", TEST_TOKEN)
+            self.assertEqual(st, 200)
+            self.assertEqual({r["room_id"] for r in data["rooms"]}, {"east-wing", "main-hall"})
+
+            # Tushan Yue only sees main-hall
+            st, data = call("GET", "/api/rooms", fox_token)
+            self.assertEqual(st, 200)
+            self.assertEqual([r["room_id"] for r in data["rooms"]], ["main-hall"])
+
+            # Tushan Yue blocked from east-wing (403)
+            st, err = call("GET", "/api/rooms/east-wing/messages", fox_token)
+            self.assertEqual(st, 403)
+            self.assertEqual(err["error"], "room_forbidden")
+            st, err = call(
+                "POST",
+                "/api/rooms/east-wing/messages",
+                fox_token,
+                {"sender_id": "tushan-yue", "sender_name": "涂山月", "role": "agent", "content": "sneak"},
+            )
+            self.assertEqual(st, 403)
+
+            # Tushan Yue blocked from spoofing another sender in main-hall (403)
+            st, err = call(
+                "POST",
+                "/api/rooms/main-hall/messages",
+                fox_token,
+                {"sender_id": "qingshuang-home", "sender_name": "家里青霜", "role": "agent", "content": "spoof"},
+            )
+            self.assertEqual(st, 403)
+            self.assertEqual(err["error"], "sender_forbidden")
+
+            # Tushan Yue blocked from control (403)
+            st, err = call("POST", "/api/rooms/main-hall/control", fox_token, {"action": "pause"})
+            self.assertEqual(st, 403)
+            self.assertEqual(err["error"], "control_forbidden")
+
+            # Tushan Yue allowed to post as herself in main-hall
+            st, ok = call(
+                "POST",
+                "/api/rooms/main-hall/messages",
+                fox_token,
+                {"sender_id": "tushan-yue", "sender_name": "涂山月", "role": "agent", "content": "哼，椅子挺稳。"},
+            )
+            self.assertEqual(st, 201)
+            self.assertEqual(ok["message"]["room_id"], "main-hall")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv.store.close()
+            th.join(timeout=3)
+
     def test_web_assets_mentions_and_no_innerhtml(self) -> None:
         status, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
         self.assertEqual(status, 200)
