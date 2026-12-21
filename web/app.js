@@ -2,12 +2,19 @@
   "use strict";
 
   const ROOM_ID = "east-wing";
+  const BASE_TITLE = document.title || "东厢传音镜 · QingShuang IM";
+  const NOTIFY_STORAGE_KEY = "qsim_notify_mode";
+  const MENTION_TOKEN_RE = /(@[\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/g;
+  const MASTER_MENTION_RE = /^@(主人|主上|主公|相公|陛下|所有人|all)$/i;
   const state = {
     room: null,
     presence: [],
     lastId: 0,
     seenIds: new Set(),
     es: null,
+    notifyMode: "off",
+    unreadCount: 0,
+    unreadMentions: 0,
   };
 
   const els = {
@@ -18,6 +25,7 @@
     bannerPaused: document.getElementById("banner-paused"),
     bannerText: document.getElementById("banner-text"),
     btnBannerResume: document.getElementById("btn-banner-resume"),
+    btnNotify: document.getElementById("btn-notify"),
     btnPause: document.getElementById("btn-pause"),
     btnGrant: document.getElementById("btn-grant"),
     btnUnlimited: document.getElementById("btn-unlimited"),
@@ -107,6 +115,115 @@
     return { side: "side-left", theme: "theme-home", icon: "🏠" };
   }
 
+  function renderRichContent(container, text) {
+    let hasMasterMention = false;
+    const raw = String(text || "");
+    let lastIndex = 0;
+    MENTION_TOKEN_RE.lastIndex = 0;
+    let match;
+    while ((match = MENTION_TOKEN_RE.exec(raw)) !== null) {
+      if (match.index > lastIndex) {
+        container.appendChild(document.createTextNode(raw.slice(lastIndex, match.index)));
+      }
+      const token = match[0];
+      const span = document.createElement("span");
+      const isMaster = MASTER_MENTION_RE.test(token);
+      if (isMaster) hasMasterMention = true;
+      span.className = isMaster ? "mention mention-master" : "mention";
+      span.textContent = token;
+      container.appendChild(span);
+      lastIndex = match.index + token.length;
+    }
+    if (lastIndex < raw.length) {
+      container.appendChild(document.createTextNode(raw.slice(lastIndex)));
+    }
+    return { hasMasterMention };
+  }
+
+  function updateDocumentTitle() {
+    if (state.unreadMentions > 0) {
+      document.title = `(@${state.unreadMentions}) ${BASE_TITLE}`;
+    } else if (state.unreadCount > 0) {
+      document.title = `(${state.unreadCount}) ${BASE_TITLE}`;
+    } else {
+      document.title = BASE_TITLE;
+    }
+  }
+
+  function clearUnread() {
+    if (state.unreadCount > 0 || state.unreadMentions > 0) {
+      state.unreadCount = 0;
+      state.unreadMentions = 0;
+      updateDocumentTitle();
+    }
+  }
+
+  function loadNotifyMode() {
+    try {
+      const saved = localStorage.getItem(NOTIFY_STORAGE_KEY);
+      if (saved === "mentions" || saved === "all" || saved === "off") {
+        state.notifyMode = saved;
+      }
+    } catch {
+      // Ignore storage access failures.
+    }
+    renderNotifyButton();
+  }
+
+  function saveNotifyMode(mode) {
+    state.notifyMode = mode;
+    try {
+      localStorage.setItem(NOTIFY_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage access failures.
+    }
+    renderNotifyButton();
+  }
+
+  function renderNotifyButton() {
+    if (!els.btnNotify) return;
+    const labels = {
+      off: "提醒: 关",
+      mentions: "提醒: 仅@我",
+      all: "提醒: 全部",
+    };
+    els.btnNotify.textContent = labels[state.notifyMode] || labels.off;
+    els.btnNotify.classList.toggle("btn-active", state.notifyMode !== "off");
+  }
+
+  function maybeNotify(msg, hasMasterMention) {
+    if (msg.role === "master") return;
+    if (document.hidden) {
+      state.unreadCount += 1;
+      if (hasMasterMention) state.unreadMentions += 1;
+      updateDocumentTitle();
+    }
+    if (state.notifyMode === "off") return;
+    const shouldFire =
+      state.notifyMode === "all"
+        ? hasMasterMention || document.hidden
+        : hasMasterMention;
+    if (!shouldFire) return;
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+
+    const preview = String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 90);
+    const title = hasMasterMention
+      ? `${msg.sender_name} @了你`
+      : `${msg.sender_name} 发来新消息`;
+    try {
+      const note = new Notification(title, {
+        body: preview,
+        tag: `qsim-${ROOM_ID}-${msg.id}`,
+      });
+      note.onclick = () => {
+        window.focus();
+        note.close();
+      };
+    } catch {
+      // Ignore browser notification errors.
+    }
+  }
+
   function appendMessages(messages, reset) {
     const nearBottom =
       els.timeline.scrollHeight - els.timeline.scrollTop - els.timeline.clientHeight < 120;
@@ -154,10 +271,21 @@
 
       const bubble = document.createElement("div");
       bubble.className = "msg-bubble";
-      bubble.textContent = msg.content;
+      const { hasMasterMention } = renderRichContent(bubble, msg.content);
+      if (hasMasterMention && msg.role !== "master") {
+        row.classList.add("has-master-mention");
+        const badge = document.createElement("span");
+        badge.className = "mention-badge";
+        badge.textContent = "@你";
+        meta.appendChild(badge);
+      }
 
       row.append(meta, bubble);
       els.timeline.appendChild(row);
+
+      if (!reset) {
+        maybeNotify(msg, hasMasterMention);
+      }
     }
 
     if (added && (reset || nearBottom)) {
@@ -291,6 +419,30 @@
     await apiPost(`./api/rooms/${encodeURIComponent(ROOM_ID)}/control`, payload);
   }
 
+  if (els.btnNotify) {
+    els.btnNotify.addEventListener("click", async () => {
+      const next =
+        state.notifyMode === "off"
+          ? "mentions"
+          : state.notifyMode === "mentions"
+            ? "all"
+            : "off";
+      if (next !== "off" && typeof Notification !== "undefined" && Notification.permission === "default") {
+        try {
+          await Notification.requestPermission();
+        } catch {
+          // Proceed with tab title counter even if permission prompt fails.
+        }
+      }
+      saveNotifyMode(next);
+    });
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) clearUnread();
+  });
+  window.addEventListener("focus", clearUnread);
+
   els.btnPause.addEventListener("click", () => {
     const paused = Boolean(state.room && state.room.paused);
     sendControl({ action: paused ? "resume" : "pause" });
@@ -312,6 +464,7 @@
   });
 
   async function bootstrap() {
+    loadNotifyMode();
     try {
       const resp = await fetch("./api/auth/me");
       const data = await resp.json();

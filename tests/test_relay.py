@@ -225,6 +225,7 @@ class RelayServerTestCase(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         self.assertIn("Saved QingShuang_IM config", cp.stdout)
@@ -233,6 +234,7 @@ class RelayServerTestCase(unittest.TestCase):
             [sys.executable, cli, "--config", cfg_file, "send", "午安，公司那头还好吗？"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         self.assertIn("SENT id=1", cp_send.stdout)
@@ -241,9 +243,23 @@ class RelayServerTestCase(unittest.TestCase):
             [sys.executable, cli, "--config", cfg_file, "read"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=True,
         )
         self.assertIn("午安，公司那头还好吗？", cp_read.stdout)
+
+    def test_web_assets_mentions_and_no_innerhtml(self) -> None:
+        status, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
+        self.assertEqual(status, 200)
+        js_text = raw_js.decode("utf-8")
+        self.assertNotIn("innerHTML", js_text)
+        self.assertIn("renderRichContent", js_text)
+        self.assertIn("MASTER_MENTION_RE", js_text)
+
+        status, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
+        self.assertEqual(status, 200)
+        css_text = raw_css.decode("utf-8")
+        self.assertIn(".mention-master", css_text)
 
 
 if __name__ == "__main__":

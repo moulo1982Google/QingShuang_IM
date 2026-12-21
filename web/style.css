@@ -232,6 +232,13 @@ body {
   background: transparent;
 }
 
+.btn-active {
+  border-color: var(--accent);
+  background: var(--home-bg);
+  color: var(--text);
+  font-weight: 600;
+}
+
 .presence-bar {
   display: flex;
   align-items: center;
@@ -366,6 +373,37 @@ body {
 .msg-row.theme-master .msg-bubble {
   background: var(--master-bg);
   border-color: var(--master-border);
+}
+
+.msg-row.has-master-mention .msg-bubble {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.mention {
+  display: inline-block;
+  padding: 0 5px;
+  margin-inline: 1px;
+  border-radius: 6px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.mention-master {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.mention-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  color: var(--danger);
 }
 
 .composer {
