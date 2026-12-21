@@ -21,6 +21,7 @@ from typing import Any
 
 DEFAULT_CONFIG_PATH = Path.home() / ".gemini" / "qingshuang_im.json"
 DEFAULT_CURSOR_PATH = Path.home() / ".gemini" / "qingshuang_im_cursors.json"
+DEFAULT_STATS_PATH = Path.home() / ".gemini" / "qingshuang_im_stats.json"
 TERMINAL_ROLE_FILE = Path.home() / ".gemini" / "frost_terminal_role.txt"
 OFFICE_HOSTNAMES = {"DESKTOP-TQHVSU5"}
 DEFAULT_ROOM = "east-wing"
@@ -228,6 +229,72 @@ def save_cursor(path: Path, key: str, last_id: int) -> None:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _stats_file(args: argparse.Namespace) -> Path:
+    custom = getattr(args, "stats_file", None)
+    if custom:
+        return Path(custom)
+    cfg_path = getattr(args, "config", None)
+    if cfg_path:
+        return Path(cfg_path).with_name(f"{Path(cfg_path).stem}_stats.json")
+    return DEFAULT_STATS_PATH
+
+
+def record_wait_stats(
+    path: Path,
+    key: str,
+    *,
+    seen: int = 0,
+    absorbed: int = 0,
+    debounced_merged: int = 0,
+    wakeups: int = 0,
+) -> None:
+    data: dict[str, dict[str, int]] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+        except Exception:
+            pass
+    bucket = data.get(key) if isinstance(data.get(key), dict) else {}
+    bucket["messages_seen"] = int(bucket.get("messages_seen", 0)) + seen
+    bucket["messages_absorbed"] = int(bucket.get("messages_absorbed", 0)) + absorbed
+    bucket["debounced_merged"] = int(bucket.get("debounced_merged", 0)) + debounced_merged
+    bucket["wakeups"] = int(bucket.get("wakeups", 0)) + wakeups
+    data[key] = bucket
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    path = _stats_file(args)
+    if args.reset:
+        if path.is_file():
+            path.unlink()
+        print(f"Reset IM stats: {path}")
+        return 0
+    if not path.is_file():
+        print("No stats recorded yet.")
+        return 0
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if args.json:
+        print(json.dumps(raw, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Stats file: {path}")
+    for key, b in sorted(raw.items()):
+        seen = int(b.get("messages_seen", 0))
+        absorbed = int(b.get("messages_absorbed", 0))
+        merged = int(b.get("debounced_merged", 0))
+        wakeups = int(b.get("wakeups", 0))
+        avoided = absorbed + merged
+        pct = (avoided / seen * 100.0) if seen > 0 else 0.0
+        print(
+            f"  [{key}] seen={seen} wakeups={wakeups} absorbed={absorbed} "
+            f"debounced_merged={merged} avoided={avoided} ({pct:.1f}% saved)"
+        )
+    return 0
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     conn = resolve_connection(args)
     q = urllib.parse.urlencode({"after": str(args.after), "limit": str(args.limit)})
@@ -370,6 +437,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
     conn = resolve_connection(args)
     room_q = urllib.parse.quote(conn["room"])
     cursor_path = _cursor_file(args)
+    stats_path = _stats_file(args)
     ckey = _cursor_key(conn)
     mention_only = bool(getattr(args, "mention_only", False))
     context_tail_n = max(0, int(getattr(args, "context_tail", 10)))
@@ -409,6 +477,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
     def _emit_messages(msgs_to_emit: list[dict[str, Any]], ctx_msgs: list[dict[str, Any]], last_id: int) -> int:
         save_cursor(cursor_path, ckey, last_id)
+        record_wait_stats(stats_path, ckey, wakeups=1)
         if args.json:
             payload: dict[str, Any] = {
                 "ok": True,
@@ -497,16 +566,30 @@ def cmd_wait(args: argparse.Namespace) -> int:
             last_room_info = data.get("room") or {}
             after_id = int(msgs[-1]["id"])
             if not mention_only:
+                record_wait_stats(stats_path, ckey, seen=len(msgs))
                 return _emit_messages(msgs, [], after_id)
 
             # In mention-only mode, silently advance cursor past non-mention chatter to avoid replay storms.
             hit_any = False
+            absorbed_now = 0
+            merged_now = 0
             for m in msgs:
                 if _matches_mention(m, mention_terms):
+                    if matched_msgs:
+                        merged_now += 1
                     matched_msgs.append(m)
                     hit_any = True
-                elif context_tail_n > 0:
-                    tail_buf.append(m)
+                else:
+                    absorbed_now += 1
+                    if context_tail_n > 0:
+                        tail_buf.append(m)
+            record_wait_stats(
+                stats_path,
+                ckey,
+                seen=len(msgs),
+                absorbed=absorbed_now,
+                debounced_merged=merged_now,
+            )
             if not hit_any and not matched_msgs:
                 save_cursor(cursor_path, ckey, after_id)
                 continue
@@ -587,6 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
     sp_wt.add_argument("--after", default="cursor", help="Message ID cursor, 'cursor' (saved unread), or 'auto' (latest)")
     sp_wt.add_argument("--cursor-file", default="", help="Optional path for persisted unread cursor JSON")
+    sp_wt.add_argument("--stats-file", default="", help="Optional path for IM wakeup savings stats JSON")
     sp_wt.add_argument("--mention-only", action="store_true", help="Only wake up on @mentions (absorb casual lines & advance cursor)")
     sp_wt.add_argument("--mention-terms", default="", help="Comma-separated mention substrings (default: @name,@id,@所有人,@all)")
     sp_wt.add_argument("--context-tail", type=int, default=10, help="Include N preceding overheard lines when woken by @mention")
@@ -595,6 +679,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_wt.add_argument("--poll-slice", type=float, default=50.0, help="Single HTTP poll slice in seconds")
     sp_wt.add_argument("--include-self", action="store_true", help="Do not filter out own sender_id")
     sp_wt.set_defaults(func=cmd_wait)
+
+    sp_ss = sub.add_parser("stats", help="Show local IM wakeup savings stats")
+    sp_ss.add_argument("--stats-file", default="", help="Optional path for IM wakeup savings stats JSON")
+    sp_ss.add_argument("--reset", action="store_true", help="Reset recorded stats")
+    sp_ss.set_defaults(func=cmd_stats)
 
     sp_ct = sub.add_parser("control", help="Control room pause/budget state")
     sp_ct.add_argument("action", choices=["pause", "resume", "grant", "set_budget", "clear"])

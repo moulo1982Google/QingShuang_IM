@@ -452,6 +452,17 @@ class RelayServerTestCase(unittest.TestCase):
         cursor_path = Path(self._tmpdir.name) / "cli_mention_cfg_cursors.json"
         saved = json.loads(cursor_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["main-hall:qingshuang-office"], 8)
+        # Confirm wakeup savings stats probe recorded absorbed + merged + single wakeup
+        cp_stats = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "stats"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("wakeups=1", cp_stats.stdout)
+        self.assertIn("absorbed=5", cp_stats.stdout)
+        self.assertIn("debounced_merged=1", cp_stats.stdout)
 
     def test_web_assets_mentions_and_no_innerhtml(self) -> None:
         status, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
