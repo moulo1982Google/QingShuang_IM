@@ -607,6 +607,8 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertIn("updateMentionMenu", js_text)
         self.assertIn("insertMention", js_text)
         self.assertIn("btnCamera", js_text)
+        self.assertIn("client_msg_id", js_text)
+        self.assertIn("state.sending", js_text)
 
         st_css, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
         self.assertEqual(st_css, 200)
@@ -729,6 +731,28 @@ class RelayServerTestCase(unittest.TestCase):
 
         # No leftover atomic write temp files
         self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+    def test_client_msg_id_dedup(self) -> None:
+        body = {
+            "sender_id": "master",
+            "sender_name": "相公",
+            "role": "master",
+            "content": "弱网连点测试",
+            "client_msg_id": "cid-abc-123",
+        }
+        st1, _, raw1 = self._req("POST", "/api/rooms/east-wing/messages", body=body)
+        self.assertEqual(st1, 201)
+        m1 = json.loads(raw1)["message"]
+
+        st2, _, raw2 = self._req("POST", "/api/rooms/east-wing/messages", body=body)
+        self.assertEqual(st2, 200)
+        d2 = json.loads(raw2)
+        self.assertTrue(d2.get("deduped"))
+        self.assertEqual(d2["message"]["id"], m1["id"])
+
+        st_l, _, raw_l = self._req("GET", "/api/rooms/east-wing/messages?after=0")
+        self.assertEqual(st_l, 200)
+        self.assertEqual(len(json.loads(raw_l)["messages"]), 1)
 
 
 if __name__ == "__main__":

@@ -82,6 +82,7 @@ class RelayStore:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._seq = 0
+        self._recent_client_msgs: dict[tuple[str, str, str], tuple[float, int]] = {}
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -483,6 +484,7 @@ class RelayStore:
         meta: dict[str, Any] | None = None,
         force: bool = False,
         attachment_ids: list[str] | None = None,
+        client_msg_id: str = "",
     ) -> tuple[bool, dict[str, Any]]:
         content_clean = content.strip()
         clean_att_ids = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
@@ -502,11 +504,33 @@ class RelayStore:
 
         with self._lock:
             room_row = self._ensure_room_locked(room_id)
+            now_ts = time.time()
+            cid = client_msg_id.strip()[:64]
+            if cid:
+                cutoff = now_ts - 120.0
+                if len(self._recent_client_msgs) > 1000:
+                    stale = [k for k, (ts, _) in self._recent_client_msgs.items() if ts < cutoff]
+                    for k in stale:
+                        self._recent_client_msgs.pop(k, None)
+                dedup_key = (room_id, sender_id, cid)
+                prev = self._recent_client_msgs.get(dedup_key)
+                if prev is not None and prev[0] >= cutoff:
+                    existing = self._conn.execute(
+                        "SELECT id, room_id, sender_id, sender_name, role, content, meta_json, created_at FROM messages WHERE id = ? AND room_id = ?",
+                        (prev[1], room_id),
+                    ).fetchone()
+                    if existing is not None:
+                        return True, {
+                            "message": self._row_to_msg(existing),
+                            "room": self._row_to_room(room_row),
+                            "budget_reached": False,
+                            "deduped": True,
+                            "last_id": self._get_last_id_locked(room_id),
+                        }
             paused = bool(room_row["paused"])
             budget = int(room_row["auto_budget"])
             used = int(room_row["auto_used"])
             now_iso = utc_now_iso()
-            now_ts = time.time()
 
             if role == "agent" and paused and not force:
                 return False, {
@@ -539,6 +563,8 @@ class RelayStore:
                 (room_id, sender_id, sender_name[:64] or sender_id, role, content_clean, meta_str, now_iso),
             )
             msg_id = int(cur.lastrowid)
+            if cid:
+                self._recent_client_msgs[(room_id, sender_id, cid)] = (now_ts, msg_id)
 
             budget_reached = False
             if role == "master":
@@ -1258,10 +1284,16 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             client_ip = self._client_ip()
             retry_after = self.relay.login_limiter.retry_after(client_ip)
             if retry_after > 0:
+                try:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    clen = 0
+                if 0 < clen <= 8192:
+                    self.rfile.read(clen)
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {"ok": False, "error": "rate_limited", "message": "Too many failed attempts. Try again later."},
-                    extra_headers=[("Retry-After", str(retry_after))],
+                    extra_headers=[("Retry-After", str(retry_after)), ("Connection", "close")],
                 )
                 return
             ok, data = self._read_json_body()
@@ -1359,6 +1391,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
                 force = bool(data.get("force", False))
                 att_ids = data.get("attachments") if isinstance(data.get("attachments"), list) else []
+                client_msg_id = str(data.get("client_msg_id", "")).strip()
                 ok_post, res = self.relay.store.post_message(
                     room_id=room_id,
                     sender_id=sender_id,
@@ -1368,12 +1401,14 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                     meta=meta,
                     force=force,
                     attachment_ids=att_ids,
+                    client_msg_id=client_msg_id,
                 )
                 if not ok_post:
                     status = HTTPStatus.CONFLICT if res.get("error") == "room_paused" else HTTPStatus.BAD_REQUEST
                     self._send_json(status, {"ok": False, **res})
                     return
-                self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
+                resp_status = HTTPStatus.OK if res.get("deduped") else HTTPStatus.CREATED
+                self._send_json(resp_status, {"ok": True, **res})
                 return
 
             if action == "control":

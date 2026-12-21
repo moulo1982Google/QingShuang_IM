@@ -25,6 +25,8 @@
     unreadCount: 0,
     unreadMentions: 0,
     pendingImages: [],
+    sending: false,
+    draftClientMsgId: "",
   };
 
   const els = {
@@ -761,12 +763,25 @@
     }
   });
 
+  function nextClientMsgId() {
+    if (state.draftClientMsgId) return state.draftClientMsgId;
+    const raw =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    state.draftClientMsgId = raw;
+    return raw;
+  }
+
   els.composer.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    if (state.sending) return;
     const content = els.msgInput.value.trim();
     const pending = [...state.pendingImages];
     if (!content && pending.length === 0) return;
     const [sender_id, sender_name, role] = els.senderSelect.value.split("|");
+    const clientMsgId = nextClientMsgId();
+    state.sending = true;
     els.btnSend.disabled = true;
     const prevLabel = els.btnSend.textContent;
     try {
@@ -792,14 +807,17 @@
         role,
         content,
         attachments: uploadedIds,
+        client_msg_id: clientMsgId,
       });
       if (res.ok) {
         els.msgInput.value = "";
+        state.draftClientMsgId = "";
         closeMentionMenu();
         state.pendingImages = [];
         renderPendingImages();
       }
     } finally {
+      state.sending = false;
       els.btnSend.textContent = prevLabel;
       els.btnSend.disabled = false;
       els.msgInput.focus();

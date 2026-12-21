@@ -802,6 +802,12 @@ dialog::backdrop {
   border-color: var(--home-border);
 }
 
+@media (max-width: 820px) {
+  .hint {
+    display: none;
+  }
+}
+
 @media (max-width: 640px) {
   .app-shell {
     border-inline: none;
