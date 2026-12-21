@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 import sys
@@ -255,11 +256,88 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertNotIn("innerHTML", js_text)
         self.assertIn("renderRichContent", js_text)
         self.assertIn("MASTER_MENTION_RE", js_text)
+        self.assertIn("openLightbox", js_text)
 
         status, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
         self.assertEqual(status, 200)
         css_text = raw_css.decode("utf-8")
         self.assertIn(".mention-master", css_text)
+        self.assertIn(".pending-remove", css_text)
+
+    def test_image_upload_serve_and_message_attachment(self) -> None:
+        # 1x1 valid PNG
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        )
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+
+        # Reject non-image magic bytes
+        st_bad, _, raw_bad = self._req(
+            "POST",
+            "/api/rooms/east-wing/images",
+            body={"full_data": base64.b64encode(b"not an image").decode("ascii")},
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(json.loads(raw_bad)["error"], "unsupported_image_type")
+
+        # Valid upload
+        st_up, _, raw_up = self._req(
+            "POST",
+            "/api/rooms/east-wing/images",
+            body={"full_data": b64, "thumb_data": b64, "width": 1, "height": 1},
+        )
+        self.assertEqual(st_up, 201)
+        img_meta = json.loads(raw_up)["image"]
+        img_id = img_meta["id"]
+
+        # Unauthenticated GET must be blocked
+        st_unauth, _, _ = self._req("GET", f"/api/rooms/east-wing/images/{img_id}/thumb", auth=False)
+        self.assertEqual(st_unauth, 401)
+
+        # Authenticated thumb + full return immutable + nosniff
+        for variant in ("thumb", "full"):
+            st_get, hdrs, body = self._req("GET", f"/api/rooms/east-wing/images/{img_id}/{variant}")
+            self.assertEqual(st_get, 200)
+            self.assertEqual(hdrs.get("Content-Type"), "image/png")
+            self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+            self.assertIn("immutable", hdrs.get("Cache-Control", ""))
+            self.assertEqual(body, png_bytes)
+
+        # Image-only message is accepted
+        st_msg, _, raw_msg = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={
+                "sender_id": "master",
+                "sender_name": "相公",
+                "role": "master",
+                "content": "",
+                "attachments": [img_id],
+            },
+        )
+        self.assertEqual(st_msg, 201)
+        atts = json.loads(raw_msg)["message"]["meta"]["attachments"]
+        self.assertEqual(len(atts), 1)
+        self.assertEqual(atts[0]["id"], img_id)
+
+        # CLI send-image end-to-end
+        img_file = Path(self._tmpdir.name) / "tiny.png"
+        img_file.write_bytes(png_bytes)
+        cli = str(REPO_ROOT / "client" / "qsim_cli.py")
+        cfg_file = str(Path(self._tmpdir.name) / "cli_img_cfg.json")
+        subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "config-set", "--url", self.base_url, "--token", TEST_TOKEN],
+            capture_output=True,
+            check=True,
+        )
+        cp = subprocess.run(
+            [sys.executable, cli, "--config", cfg_file, "send-image", str(img_file), "--caption", "试发一张"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("SENT id=2", cp.stdout)
 
 
 if __name__ == "__main__":

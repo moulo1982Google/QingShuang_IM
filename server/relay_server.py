@@ -34,10 +34,27 @@ PRESENCE_TTL_SECONDS = 180.0
 SESSION_TTL_SECONDS = 30 * 24 * 3600
 ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 SENDER_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
+IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 VALID_ROLES = {"agent", "master", "system"}
+DEFAULT_IMAGE_MAX_BYTES = 6 * 1024 * 1024
+DEFAULT_UPLOAD_QUOTA_MB = 4096
+MAX_IMAGES_PER_MESSAGE = 6
+MAX_JSON_BODY = 65536
+MAX_JSON_IMAGE_BODY = 14 * 1024 * 1024
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = REPO_ROOT / "web"
+
+
+def sniff_image_type(raw: bytes) -> tuple[str, str] | None:
+    """Return (mime, ext) by magic bytes; reject unknown formats."""
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", "png"
+    if len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", "jpg"
+    return None
 
 
 def utc_now_iso() -> str:
@@ -47,9 +64,17 @@ def utc_now_iso() -> str:
 class RelayStore:
     """Thread-safe SQLite store with condition-based instant push notification."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        uploads_dir: Path | None = None,
+        upload_quota_mb: int = DEFAULT_UPLOAD_QUOTA_MB,
+    ) -> None:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir = uploads_dir if uploads_dir is not None else (db_path.parent / "uploads")
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.upload_quota_bytes = max(10, int(upload_quota_mb)) * 1024 * 1024
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._seq = 0
@@ -93,6 +118,21 @@ class RelayStore:
                     last_seen_at TEXT NOT NULL,
                     PRIMARY KEY (room_id, client_id)
                 );
+                CREATE TABLE IF NOT EXISTS images (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    thumb_mime TEXT NOT NULL,
+                    full_ext TEXT NOT NULL,
+                    thumb_ext TEXT NOT NULL,
+                    full_bytes INTEGER NOT NULL,
+                    thumb_bytes INTEGER NOT NULL,
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_images_room_created
+                    ON images(room_id, created_at);
                 """
             )
             self._ensure_room_locked(DEFAULT_ROOM_ID, DEFAULT_ROOM_TITLE)
@@ -289,6 +329,139 @@ class RelayStore:
             last_id = self._get_last_id_locked(room_id)
             return [self._row_to_msg(r) for r in rows], last_id
 
+    def _image_to_attachment(self, row: sqlite3.Row) -> dict[str, Any]:
+        img_id = row["id"]
+        return {
+            "id": img_id,
+            "mime": row["mime"],
+            "thumb_mime": row["thumb_mime"],
+            "full_bytes": int(row["full_bytes"]),
+            "thumb_bytes": int(row["thumb_bytes"]),
+            "width": int(row["width"]),
+            "height": int(row["height"]),
+            "thumb_url": f"./api/rooms/{row['room_id']}/images/{img_id}/thumb",
+            "full_url": f"./api/rooms/{row['room_id']}/images/{img_id}/full",
+        }
+
+    def _enforce_upload_quota_locked(self) -> None:
+        rows = self._conn.execute(
+            "SELECT id, room_id, full_ext, thumb_ext, full_bytes, thumb_bytes FROM images ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+        total = sum(int(r["full_bytes"]) + int(r["thumb_bytes"]) for r in rows)
+        if total <= self.upload_quota_bytes:
+            return
+        for r in rows:
+            if total <= self.upload_quota_bytes:
+                break
+            room_dir = self.uploads_dir / r["room_id"]
+            for name in (f"{r['id']}_full.{r['full_ext']}", f"{r['id']}_thumb.{r['thumb_ext']}"):
+                fp = room_dir / name
+                try:
+                    if fp.is_file():
+                        fp.unlink()
+                except OSError:
+                    pass
+            self._conn.execute("DELETE FROM images WHERE id = ?", (r["id"],))
+            total -= int(r["full_bytes"]) + int(r["thumb_bytes"])
+
+    def save_image(
+        self,
+        room_id: str,
+        full_raw: bytes,
+        thumb_raw: bytes | None = None,
+        width: int = 0,
+        height: int = 0,
+    ) -> tuple[bool, dict[str, Any]]:
+        if not full_raw or len(full_raw) > DEFAULT_IMAGE_MAX_BYTES:
+            return False, {"error": "invalid_image_size", "message": "Image exceeds size limit (6 MB)."}
+        full_kind = sniff_image_type(full_raw)
+        if full_kind is None:
+            return False, {"error": "unsupported_image_type", "message": "Only PNG, JPEG, or WebP images are allowed."}
+        full_mime, full_ext = full_kind
+
+        if thumb_raw:
+            if len(thumb_raw) > DEFAULT_IMAGE_MAX_BYTES:
+                return False, {"error": "invalid_thumb_size", "message": "Thumbnail exceeds size limit."}
+            thumb_kind = sniff_image_type(thumb_raw)
+            if thumb_kind is None:
+                return False, {"error": "unsupported_thumb_type", "message": "Unsupported thumbnail format."}
+            thumb_mime, thumb_ext = thumb_kind
+        else:
+            thumb_raw = full_raw
+            thumb_mime, thumb_ext = full_mime, full_ext
+
+        img_id = secrets.token_hex(16)
+        room_dir = self.uploads_dir / room_id
+        room_dir.mkdir(parents=True, exist_ok=True)
+        full_path = room_dir / f"{img_id}_full.{full_ext}"
+        thumb_path = room_dir / f"{img_id}_thumb.{thumb_ext}"
+        try:
+            full_path.write_bytes(full_raw)
+            if thumb_path != full_path:
+                thumb_path.write_bytes(thumb_raw)
+            else:
+                thumb_path.write_bytes(full_raw)
+        except OSError as exc:
+            for p in (full_path, thumb_path):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+            return False, {"error": "disk_write_failed", "message": str(exc)}
+
+        now_iso = utc_now_iso()
+        with self._lock:
+            self._ensure_room_locked(room_id)
+            self._conn.execute(
+                """
+                INSERT INTO images(id, room_id, mime, thumb_mime, full_ext, thumb_ext, full_bytes, thumb_bytes, width, height, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    img_id,
+                    room_id,
+                    full_mime,
+                    thumb_mime,
+                    full_ext,
+                    thumb_ext,
+                    len(full_raw),
+                    len(thumb_raw),
+                    max(0, min(int(width or 0), 20000)),
+                    max(0, min(int(height or 0), 20000)),
+                    now_iso,
+                ),
+            )
+            self._enforce_upload_quota_locked()
+            row = self._conn.execute(
+                "SELECT id, room_id, mime, thumb_mime, full_ext, thumb_ext, full_bytes, thumb_bytes, width, height FROM images WHERE id = ?",
+                (img_id,),
+            ).fetchone()
+            self._conn.commit()
+        if row is None:
+            return False, {"error": "quota_evicted", "message": "Image exceeded storage quota."}
+        return True, {"image": self._image_to_attachment(row)}
+
+    def get_image_file(self, room_id: str, img_id: str, variant: str) -> tuple[Path, str] | None:
+        if not IMAGE_ID_RE.match(img_id) or variant not in {"thumb", "full"}:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, room_id, mime, thumb_mime, full_ext, thumb_ext FROM images WHERE id = ? AND room_id = ?",
+                (img_id, room_id),
+            ).fetchone()
+        if row is None:
+            return None
+        ext = row["thumb_ext"] if variant == "thumb" else row["full_ext"]
+        mime = row["thumb_mime"] if variant == "thumb" else row["mime"]
+        fp = self.uploads_dir / room_id / f"{img_id}_{variant}.{ext}"
+        if not fp.is_file() and variant == "thumb":
+            fp = self.uploads_dir / room_id / f"{img_id}_full.{row['full_ext']}"
+            mime = row["mime"]
+        if not fp.is_file():
+            return None
+        return fp, mime
+
     def post_message(
         self,
         room_id: str,
@@ -298,9 +471,13 @@ class RelayStore:
         content: str,
         meta: dict[str, Any] | None = None,
         force: bool = False,
+        attachment_ids: list[str] | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         content_clean = content.strip()
-        if not content_clean:
+        clean_att_ids = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
+        if len(clean_att_ids) > MAX_IMAGES_PER_MESSAGE:
+            return False, {"error": "too_many_images", "message": f"At most {MAX_IMAGES_PER_MESSAGE} images per message."}
+        if not content_clean and not clean_att_ids:
             return False, {"error": "empty_content", "message": "Message content cannot be empty."}
         if len(content_clean) > MAX_CONTENT_LEN:
             return False, {
@@ -327,7 +504,22 @@ class RelayStore:
                     "room": self._row_to_room(room_row),
                 }
 
-            meta_str = json.dumps(meta or {}, ensure_ascii=False)
+            verified_attachments: list[dict[str, Any]] = []
+            for img_id in clean_att_ids:
+                if not IMAGE_ID_RE.match(img_id):
+                    return False, {"error": "invalid_image_id", "message": f"Invalid image ID: {img_id}"}
+                img_row = self._conn.execute(
+                    "SELECT id, room_id, mime, thumb_mime, full_ext, thumb_ext, full_bytes, thumb_bytes, width, height FROM images WHERE id = ? AND room_id = ?",
+                    (img_id, room_id),
+                ).fetchone()
+                if img_row is None:
+                    return False, {"error": "image_not_found", "message": f"Image not found in room: {img_id}"}
+                verified_attachments.append(self._image_to_attachment(img_row))
+
+            merged_meta = dict(meta or {})
+            if verified_attachments:
+                merged_meta["attachments"] = verified_attachments
+            meta_str = json.dumps(merged_meta, ensure_ascii=False)
             cur = self._conn.execute(
                 """
                 INSERT INTO messages(room_id, sender_id, sender_name, role, content, meta_json, created_at)
@@ -412,6 +604,19 @@ class RelayStore:
                 paused = False
             elif action == "clear":
                 self._conn.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
+                img_rows = self._conn.execute(
+                    "SELECT id, full_ext, thumb_ext FROM images WHERE room_id = ?", (room_id,)
+                ).fetchall()
+                room_dir = self.uploads_dir / room_id
+                for r in img_rows:
+                    for name in (f"{r['id']}_full.{r['full_ext']}", f"{r['id']}_thumb.{r['thumb_ext']}"):
+                        fp = room_dir / name
+                        try:
+                            if fp.is_file():
+                                fp.unlink()
+                        except OSError:
+                            pass
+                self._conn.execute("DELETE FROM images WHERE room_id = ?", (room_id,))
                 cur_used = 0
                 paused = False
             else:
@@ -629,12 +834,12 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json_body(self) -> tuple[bool, dict[str, Any]]:
+    def _read_json_body(self, max_bytes: int = MAX_JSON_BODY) -> tuple[bool, dict[str, Any]]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return False, {"error": "invalid_content_length"}
-        if length <= 0 or length > 65536:
+        if length <= 0 or length > max_bytes:
             return False, {"error": "invalid_body_size"}
         raw = self.rfile.read(length)
         try:
@@ -657,7 +862,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             f"default-src 'self'; "
             f"script-src 'nonce-{nonce}' 'strict-dynamic' 'self' 'report-sample'; "
             f"style-src 'self'; "
-            f"img-src 'self' data:; "
+            f"img-src 'self' data: blob:; "
             f"connect-src 'self'; "
             f"object-src 'none'; "
             f"base-uri 'none'; "
@@ -798,6 +1003,27 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             return
 
         parts = [p for p in path.split("/") if p]
+        # /api/rooms/<room_id>/images/<img_id>/<variant>
+        if len(parts) == 6 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "images":
+            room_id, img_id, variant = parts[2], parts[4], parts[5]
+            if not ROOM_ID_RE.match(room_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+            found = self.relay.store.get_image_file(room_id, img_id, variant)
+            if found is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "image_not_found"})
+                return
+            fp, mime = found
+            body = fp.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self._send_common_security_headers()
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         # /api/rooms/<room_id>/<action>
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms":
             room_id, action = parts[2], parts[3]
@@ -909,6 +1135,32 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
                 return
 
+            if action == "images":
+                ok, data = self._read_json_body(max_bytes=MAX_JSON_IMAGE_BODY)
+                if not ok:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
+                    return
+                full_b64 = str(data.get("full_data", "")).strip()
+                thumb_b64 = str(data.get("thumb_data", "")).strip()
+                try:
+                    full_raw = base64.b64decode(full_b64, validate=True)
+                    thumb_raw = base64.b64decode(thumb_b64, validate=True) if thumb_b64 else None
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_base64"})
+                    return
+                ok_img, res = self.relay.store.save_image(
+                    room_id=room_id,
+                    full_raw=full_raw,
+                    thumb_raw=thumb_raw,
+                    width=int(data.get("width") or 0),
+                    height=int(data.get("height") or 0),
+                )
+                if not ok_img:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **res})
+                    return
+                self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
+                return
+
             ok, data = self._read_json_body()
             if not ok:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
@@ -921,6 +1173,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 content = str(data.get("content", ""))
                 meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
                 force = bool(data.get("force", False))
+                att_ids = data.get("attachments") if isinstance(data.get("attachments"), list) else []
                 ok_post, res = self.relay.store.post_message(
                     room_id=room_id,
                     sender_id=sender_id,
@@ -929,6 +1182,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                     content=content,
                     meta=meta,
                     force=force,
+                    attachment_ids=att_ids,
                 )
                 if not ok_post:
                     status = HTTPStatus.CONFLICT if res.get("error") == "room_paused" else HTTPStatus.BAD_REQUEST
@@ -967,8 +1221,10 @@ def create_server(
     db_path: Path,
     token: str,
     web_dir: Path = WEB_DIR,
+    uploads_dir: Path | None = None,
+    upload_quota_mb: int = DEFAULT_UPLOAD_QUOTA_MB,
 ) -> RelayHTTPServer:
-    store = RelayStore(db_path)
+    store = RelayStore(db_path, uploads_dir=uploads_dir, upload_quota_mb=upload_quota_mb)
     signer = SessionSigner(token)
     return RelayHTTPServer((host, port), store=store, signer=signer, web_dir=web_dir)
 
@@ -981,6 +1237,15 @@ def main() -> int:
         "--db",
         default=os.environ.get("QINGSHUANG_IM_DB", str(REPO_ROOT / "data" / "relay.db")),
     )
+    parser.add_argument(
+        "--uploads-dir",
+        default=os.environ.get("QINGSHUANG_IM_UPLOADS", ""),
+    )
+    parser.add_argument(
+        "--upload-quota-mb",
+        type=int,
+        default=int(os.environ.get("QINGSHUANG_IM_UPLOAD_QUOTA_MB", str(DEFAULT_UPLOAD_QUOTA_MB))),
+    )
     parser.add_argument("--token", default=os.environ.get("QINGSHUANG_IM_TOKEN", ""))
     args = parser.parse_args()
 
@@ -989,8 +1254,18 @@ def main() -> int:
         sys.stderr.write("ERROR: QINGSHUANG_IM_TOKEN (or --token) must be at least 12 characters.\n")
         return 2
 
-    httpd = create_server(args.host, args.port, Path(args.db), token)
-    sys.stderr.write(f"QingShuang_IM listening on http://{args.host}:{args.port} (db={args.db})\n")
+    uploads_path = Path(args.uploads_dir) if args.uploads_dir.strip() else None
+    httpd = create_server(
+        args.host,
+        args.port,
+        Path(args.db),
+        token,
+        uploads_dir=uploads_path,
+        upload_quota_mb=args.upload_quota_mb,
+    )
+    sys.stderr.write(
+        f"QingShuang_IM listening on http://{args.host}:{args.port} (db={args.db}, uploads={httpd.store.uploads_dir}, quota_mb={args.upload_quota_mb})\n"
+    )
 
     def _shutdown(_signum: int, _frame: Any) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
 import os
 import socket
@@ -132,7 +134,10 @@ def http_json(
 
 
 def format_message_line(msg: dict[str, Any]) -> str:
-    return f"#{msg['id']} [{msg['created_at']}] {msg['sender_name']} ({msg['sender_id']}/{msg['role']}): {msg['content']}"
+    atts = (msg.get("meta") or {}).get("attachments") or []
+    suffix = f" [图片 x{len(atts)}]" if atts else ""
+    body = msg["content"] if msg["content"] else ""
+    return f"#{msg['id']} [{msg['created_at']}] {msg['sender_name']} ({msg['sender_id']}/{msg['role']}): {body}{suffix}"
 
 
 def cmd_config_set(args: argparse.Namespace) -> int:
@@ -226,6 +231,67 @@ def cmd_send(args: argparse.Namespace) -> int:
     print(
         f"SENT id={msg['id']} sender={msg['sender_name']} auto_turns={budget_label} paused={room['paused']}"
     )
+    return 0
+
+
+def _encode_image_pair(img_path: Path) -> tuple[bytes, bytes, int, int]:
+    raw = img_path.read_bytes()
+    try:
+        from PIL import Image
+    except ImportError:
+        return raw, raw, 0, 0
+    with Image.open(io.BytesIO(raw)) as im:
+        im = im.convert("RGB")
+        full = im.copy()
+        full.thumbnail((1280, 1280), Image.LANCZOS)
+        w, h = full.size
+        buf_full = io.BytesIO()
+        full.save(buf_full, format="WEBP", quality=80)
+        thumb = im.copy()
+        thumb.thumbnail((320, 320), Image.LANCZOS)
+        buf_thumb = io.BytesIO()
+        thumb.save(buf_thumb, format="WEBP", quality=72)
+        return buf_full.getvalue(), buf_thumb.getvalue(), w, h
+
+
+def cmd_send_image(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    img_path = Path(args.image)
+    if not img_path.is_file():
+        sys.stderr.write(f"ERROR: Image file not found: {img_path}\n")
+        return 2
+    full_bytes, thumb_bytes, width, height = _encode_image_pair(img_path)
+    up_payload = {
+        "full_data": base64.b64encode(full_bytes).decode("ascii"),
+        "thumb_data": base64.b64encode(thumb_bytes).decode("ascii"),
+        "width": width,
+        "height": height,
+    }
+    room_q = urllib.parse.quote(conn["room"])
+    st_up, up_data = http_json(conn, "POST", f"api/rooms/{room_q}/images", body=up_payload, timeout=60.0)
+    if st_up not in (200, 201):
+        sys.stderr.write(f"ERROR ({st_up}): {json.dumps(up_data, ensure_ascii=False)}\n")
+        return 1
+    img_id = up_data["image"]["id"]
+    msg_payload = {
+        "sender_id": conn["sender_id"],
+        "sender_name": conn["sender_name"],
+        "role": args.role,
+        "content": args.caption or "",
+        "force": bool(args.force),
+        "attachments": [img_id],
+    }
+    status, data = http_json(conn, "POST", f"api/rooms/{room_q}/messages", body=msg_payload)
+    if status not in (200, 201):
+        sys.stderr.write(f"ERROR ({status}): {json.dumps(data, ensure_ascii=False)}\n")
+        return 3 if status == 409 else 1
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    msg = data["message"]
+    room = data["room"]
+    budget_label = "unlimited" if room["auto_budget"] == 0 else f"{room['auto_used']}/{room['auto_budget']}"
+    print(f"SENT id={msg['id']} sender={msg['sender_name']} image={img_id} auto_turns={budget_label} paused={room['paused']}")
     return 0
 
 
@@ -362,6 +428,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sd.add_argument("--role", default="agent", choices=["agent", "master", "system"])
     sp_sd.add_argument("--force", action="store_true")
     sp_sd.set_defaults(func=cmd_send)
+
+    sp_si = sub.add_parser("send-image", help="Upload and send an image (auto-compressed if Pillow is installed)")
+    sp_si.add_argument("image", help="Path to PNG/JPEG/WebP image file")
+    sp_si.add_argument("--caption", default="", help="Optional text caption")
+    sp_si.add_argument("--role", default="agent", choices=["agent", "master", "system"])
+    sp_si.add_argument("--force", action="store_true")
+    sp_si.set_defaults(func=cmd_send_image)
 
     sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
     sp_wt.add_argument("--after", default="auto", help="Message ID cursor or 'auto'")

@@ -6,6 +6,9 @@
   const NOTIFY_STORAGE_KEY = "qsim_notify_mode";
   const MENTION_TOKEN_RE = /(@[\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/g;
   const MASTER_MENTION_RE = /^@(主人|主上|主公|相公|陛下|所有人|all)$/i;
+  const MAX_PENDING_IMAGES = 6;
+  const FULL_MAX_EDGE = 1280;
+  const THUMB_MAX_EDGE = 320;
   const state = {
     room: null,
     presence: [],
@@ -15,6 +18,7 @@
     notifyMode: "off",
     unreadCount: 0,
     unreadMentions: 0,
+    pendingImages: [],
   };
 
   const els = {
@@ -33,8 +37,16 @@
     timeline: document.getElementById("timeline"),
     composer: document.getElementById("composer"),
     senderSelect: document.getElementById("sender-select"),
+    pendingImages: document.getElementById("pending-images"),
+    btnAttach: document.getElementById("btn-attach"),
+    imageInput: document.getElementById("image-input"),
     msgInput: document.getElementById("msg-input"),
     btnSend: document.getElementById("btn-send"),
+    lightbox: document.getElementById("lightbox"),
+    lightboxImg: document.getElementById("lightbox-img"),
+    lightboxInfo: document.getElementById("lightbox-info"),
+    lightboxDownload: document.getElementById("lightbox-download"),
+    lightboxClose: document.getElementById("lightbox-close"),
     authDialog: document.getElementById("auth-dialog"),
     authForm: document.getElementById("auth-form"),
     tokenInput: document.getElementById("token-input"),
@@ -206,7 +218,9 @@
     if (!shouldFire) return;
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
 
-    const preview = String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 90);
+    const rawPreview = String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 90);
+    const attCount = Array.isArray(msg.meta && msg.meta.attachments) ? msg.meta.attachments.length : 0;
+    const preview = rawPreview || (attCount > 0 ? `[图片 x${attCount}]` : "");
     const title = hasMasterMention
       ? `${msg.sender_name} @了你`
       : `${msg.sender_name} 发来新消息`;
@@ -271,7 +285,32 @@
 
       const bubble = document.createElement("div");
       bubble.className = "msg-bubble";
-      const { hasMasterMention } = renderRichContent(bubble, msg.content);
+      let hasMasterMention = false;
+      if (msg.content) {
+        const res = renderRichContent(bubble, msg.content);
+        hasMasterMention = res.hasMasterMention;
+      }
+      const attachments = Array.isArray(msg.meta && msg.meta.attachments) ? msg.meta.attachments : [];
+      if (attachments.length > 0) {
+        const gallery = document.createElement("div");
+        gallery.className = msg.content ? "msg-gallery has-text" : "msg-gallery";
+        for (const att of attachments) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "thumb-btn";
+          btn.title = `点击查看原图（${formatBytes(att.full_bytes || 0)}）`;
+          const img = document.createElement("img");
+          img.className = "msg-thumb";
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.src = att.thumb_url;
+          img.alt = "缩略图";
+          btn.appendChild(img);
+          btn.addEventListener("click", () => openLightbox(att));
+          gallery.appendChild(btn);
+        }
+        bubble.appendChild(gallery);
+      }
       if (hasMasterMention && msg.role !== "master") {
         row.classList.add("has-master-mention");
         const badge = document.createElement("span");
@@ -386,23 +425,229 @@
     ev.preventDefault();
   });
 
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+    return `${n} B`;
+  }
+
+  function dataUrlToBase64(dataUrl) {
+    const idx = dataUrl.indexOf(",");
+    return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+  }
+
+  function encodeCanvasWithFallback(canvas, quality) {
+    let url = canvas.toDataURL("image/webp", quality);
+    if (!url.startsWith("data:image/webp")) {
+      url = canvas.toDataURL("image/jpeg", quality);
+    }
+    return url;
+  }
+
+  function loadImageFromFile(file) {
+    return new Promise((resolve, reject) => {
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(img);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        reject(new Error("无法解码图片"));
+      };
+      img.src = objUrl;
+    });
+  }
+
+  function drawScaled(img, maxEdge) {
+    const sw = img.naturalWidth || img.width;
+    const sh = img.naturalHeight || img.height;
+    const scale = Math.min(1, maxEdge / Math.max(sw, sh, 1));
+    const tw = Math.max(1, Math.round(sw * scale));
+    const th = Math.max(1, Math.round(sh * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, tw, th);
+    return { canvas, width: tw, height: th };
+  }
+
+  async function compressImageFile(file) {
+    const img = await loadImageFromFile(file);
+    const full = drawScaled(img, FULL_MAX_EDGE);
+    const thumb = drawScaled(img, THUMB_MAX_EDGE);
+    const fullDataUrl = encodeCanvasWithFallback(full.canvas, 0.8);
+    const thumbDataUrl = encodeCanvasWithFallback(thumb.canvas, 0.72);
+    const fullB64 = dataUrlToBase64(fullDataUrl);
+    const thumbB64 = dataUrlToBase64(thumbDataUrl);
+    const approxBytes = Math.round((fullB64.length * 3) / 4);
+    return {
+      id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      name: file.name || "image.webp",
+      previewUrl: thumbDataUrl,
+      fullB64,
+      thumbB64,
+      width: full.width,
+      height: full.height,
+      approxBytes,
+    };
+  }
+
+  function renderPendingImages() {
+    if (!els.pendingImages) return;
+    els.pendingImages.replaceChildren();
+    if (state.pendingImages.length === 0) {
+      els.pendingImages.hidden = true;
+      return;
+    }
+    els.pendingImages.hidden = false;
+    for (const item of state.pendingImages) {
+      const card = document.createElement("div");
+      card.className = "pending-item";
+
+      const img = document.createElement("img");
+      img.src = item.previewUrl;
+      img.alt = item.name;
+
+      const size = document.createElement("span");
+      size.className = "pending-size";
+      size.textContent = formatBytes(item.approxBytes);
+
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "pending-remove";
+      rm.textContent = "×";
+      rm.title = "移除此图片";
+      rm.setAttribute("aria-label", "移除图片");
+      rm.addEventListener("click", () => {
+        state.pendingImages = state.pendingImages.filter((x) => x.id !== item.id);
+        renderPendingImages();
+      });
+
+      card.append(img, size, rm);
+      els.pendingImages.appendChild(card);
+    }
+  }
+
+  async function queueImageFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+    if (files.length === 0) return;
+    const roomLeft = MAX_PENDING_IMAGES - state.pendingImages.length;
+    if (roomLeft <= 0) return;
+    els.btnSend.disabled = true;
+    try {
+      for (const file of files.slice(0, roomLeft)) {
+        try {
+          const item = await compressImageFile(file);
+          state.pendingImages.push(item);
+          renderPendingImages();
+        } catch {
+          // Skip unreadable image files silently.
+        }
+      }
+    } finally {
+      els.btnSend.disabled = false;
+    }
+  }
+
+  function openLightbox(att) {
+    if (!els.lightbox) return;
+    const dim = att.width && att.height ? `${att.width}×${att.height} · ` : "";
+    els.lightboxInfo.textContent = `加载原图中…（${dim}${formatBytes(att.full_bytes || 0)}）`;
+    els.lightboxImg.onload = () => {
+      els.lightboxInfo.textContent = `${dim}${formatBytes(att.full_bytes || 0)}`;
+    };
+    els.lightboxImg.onerror = () => {
+      els.lightboxInfo.textContent = "原图加载失败";
+    };
+    els.lightboxImg.src = att.full_url;
+    els.lightboxDownload.href = att.full_url;
+    if (!els.lightbox.open) {
+      els.lightbox.showModal();
+    }
+  }
+
+  function closeLightbox() {
+    if (!els.lightbox || !els.lightbox.open) return;
+    els.lightbox.close();
+    els.lightboxImg.removeAttribute("src");
+  }
+
+  if (els.lightboxClose) {
+    els.lightboxClose.addEventListener("click", closeLightbox);
+  }
+  if (els.lightbox) {
+    els.lightbox.addEventListener("click", (ev) => {
+      if (ev.target === els.lightbox) closeLightbox();
+    });
+  }
+
+  if (els.btnAttach && els.imageInput) {
+    els.btnAttach.addEventListener("click", () => els.imageInput.click());
+    els.imageInput.addEventListener("change", () => {
+      queueImageFiles(els.imageInput.files);
+      els.imageInput.value = "";
+    });
+  }
+
+  els.composer.addEventListener("paste", (ev) => {
+    const items = ev.clipboardData && ev.clipboardData.items;
+    if (!items) return;
+    const imgFiles = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) imgFiles.push(f);
+      }
+    }
+    if (imgFiles.length > 0) {
+      ev.preventDefault();
+      queueImageFiles(imgFiles);
+    }
+  });
+
   els.composer.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const content = els.msgInput.value.trim();
-    if (!content) return;
+    const pending = [...state.pendingImages];
+    if (!content && pending.length === 0) return;
     const [sender_id, sender_name, role] = els.senderSelect.value.split("|");
     els.btnSend.disabled = true;
+    const prevLabel = els.btnSend.textContent;
     try {
+      const uploadedIds = [];
+      for (let i = 0; i < pending.length; i += 1) {
+        els.btnSend.textContent = `传图 ${i + 1}/${pending.length}`;
+        const item = pending[i];
+        const up = await apiPost(`./api/rooms/${encodeURIComponent(ROOM_ID)}/images`, {
+          full_data: item.fullB64,
+          thumb_data: item.thumbB64,
+          width: item.width,
+          height: item.height,
+        });
+        if (!up.ok || !up.data.image) {
+          return;
+        }
+        uploadedIds.push(up.data.image.id);
+      }
+      els.btnSend.textContent = "发送中…";
       const res = await apiPost(`./api/rooms/${encodeURIComponent(ROOM_ID)}/messages`, {
         sender_id,
         sender_name,
         role,
         content,
+        attachments: uploadedIds,
       });
       if (res.ok) {
         els.msgInput.value = "";
+        state.pendingImages = [];
+        renderPendingImages();
       }
     } finally {
+      els.btnSend.textContent = prevLabel;
       els.btnSend.disabled = false;
       els.msgInput.focus();
     }

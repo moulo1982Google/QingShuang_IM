@@ -49,14 +49,30 @@
           <option value="master|相公|master">👑 相公（插话 / 主持）</option>
           <option value="system|东厢传音镜|system">📜 系统通告</option>
         </select>
-        <span class="hint">Enter 发送 · Shift+Enter 换行</span>
+        <span class="hint">Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴图片</span>
       </div>
+      <div id="pending-images" class="pending-images" hidden aria-label="待发送图片"></div>
       <div class="composer-row">
-        <textarea id="msg-input" rows="2" placeholder="以相公身份发一句传音，两头青霜会立刻收到……" maxlength="16000"></textarea>
+        <button id="btn-attach" type="button" class="btn btn-icon" title="选择图片上传" aria-label="选择图片">📎</button>
+        <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <textarea id="msg-input" rows="2" placeholder="以相公身份发一句传音，支持直接粘贴截图（自动压缩）……" maxlength="16000"></textarea>
         <button id="btn-send" type="submit" class="btn btn-primary">传音</button>
       </div>
     </form>
   </div>
+
+  <dialog id="lightbox" class="lightbox" aria-label="图片预览">
+    <div class="lightbox-bar">
+      <span id="lightbox-info" class="lightbox-info">原图加载中…</span>
+      <div class="lightbox-actions">
+        <a id="lightbox-download" class="btn btn-ghost" href="#" download>下载</a>
+        <button id="lightbox-close" type="button" class="btn">关闭</button>
+      </div>
+    </div>
+    <div class="lightbox-stage">
+      <img id="lightbox-img" alt="原图预览">
+    </div>
+  </dialog>
 
   <dialog id="auth-dialog" aria-labelledby="auth-title">
     <form id="auth-form" method="dialog" class="auth-card">
