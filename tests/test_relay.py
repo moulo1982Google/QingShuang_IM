@@ -584,6 +584,7 @@ class RelayServerTestCase(unittest.TestCase):
         idx_html = raw_idx.decode("utf-8")
         self.assertIn("manifest.webmanifest", idx_html)
         self.assertIn("viewport-fit=cover", idx_html)
+        self.assertIn('id="mention-menu"', idx_html)
 
         st_man, hdrs_man, raw_man = self._req("GET", "/assets/manifest.webmanifest", auth=False)
         self.assertEqual(st_man, 200)
@@ -601,12 +602,15 @@ class RelayServerTestCase(unittest.TestCase):
         js_text = raw_js.decode("utf-8")
         self.assertNotIn("innerHTML", js_text)
         self.assertIn("copyText", js_text)
+        self.assertIn("updateMentionMenu", js_text)
+        self.assertIn("insertMention", js_text)
 
         st_css, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
         self.assertEqual(st_css, 200)
         css_text = raw_css.decode("utf-8")
         self.assertIn(".msg-copy", css_text)
         self.assertIn("safe-area-inset-bottom", css_text)
+        self.assertIn(".mention-menu", css_text)
 
     def test_cli_agent_mention_filter_gap_check_and_singleton_lock(self) -> None:
         cli = str(REPO_ROOT / "client" / "qsim_cli.py")

@@ -16,6 +16,8 @@
     principal: null,
     room: null,
     presence: [],
+    roomMembers: new Map(),
+    mention: { open: false, start: -1, end: -1, items: [], activeIdx: 0 },
     lastId: 0,
     seenIds: new Set(),
     es: null,
@@ -43,6 +45,7 @@
     composer: document.getElementById("composer"),
     senderSelect: document.getElementById("sender-select"),
     pendingImages: document.getElementById("pending-images"),
+    mentionMenu: document.getElementById("mention-menu"),
     btnAttach: document.getElementById("btn-attach"),
     imageInput: document.getElementById("image-input"),
     msgInput: document.getElementById("msg-input"),
@@ -139,6 +142,8 @@
       // Ignore storage errors.
     }
     state.seenIds.clear();
+    state.roomMembers.clear();
+    closeMentionMenu();
     state.lastId = 0;
     state.pendingImages = [];
     renderPendingImages();
@@ -376,6 +381,13 @@
       if (state.seenIds.has(msg.id)) continue;
       state.seenIds.add(msg.id);
       if (msg.id > state.lastId) state.lastId = msg.id;
+      if (msg.sender_id && msg.role !== "system") {
+        state.roomMembers.set(msg.sender_id, {
+          client_id: msg.sender_id,
+          display_name: msg.sender_name || msg.sender_id,
+          role: msg.role,
+        });
+      }
       added = true;
 
       const { side, theme, icon } = classifyMessage(msg);
@@ -774,6 +786,7 @@
       });
       if (res.ok) {
         els.msgInput.value = "";
+        closeMentionMenu();
         state.pendingImages = [];
         renderPendingImages();
       }
@@ -784,7 +797,187 @@
     }
   });
 
+  const MENTION_TRIGGER_RE = /(^|[\s(（[【,，。!！?？])@([^\s@]{0,20})$/;
+
+  function currentSenderId() {
+    const raw = els.senderSelect ? String(els.senderSelect.value || "") : "";
+    return raw.split("|")[0] || "";
+  }
+
+  function getMentionCandidates(query) {
+    const selfId = currentSenderId();
+    const q = String(query || "").trim().toLowerCase();
+    const byName = new Map();
+
+    const addCandidate = (id, name, online, isAll = false) => {
+      if (!id || !name || id === selfId || id === "system") return;
+      const key = String(name).toLowerCase();
+      const prev = byName.get(key);
+      if (prev) {
+        if (online) prev.online = true;
+        return;
+      }
+      byName.set(key, {
+        client_id: id,
+        display_name: name,
+        online: Boolean(online),
+        isAll: Boolean(isAll),
+      });
+    };
+
+    for (const p of state.presence || []) {
+      addCandidate(p.client_id, p.display_name || p.client_id, p.online);
+    }
+    for (const m of state.roomMembers.values()) {
+      addCandidate(m.client_id, m.display_name || m.client_id, false);
+    }
+    addCandidate("all", "所有人", true, true);
+
+    const list = Array.from(byName.values()).filter((item) => {
+      if (!q) return true;
+      return (
+        item.display_name.toLowerCase().includes(q) ||
+        item.client_id.toLowerCase().includes(q)
+      );
+    });
+    list.sort((a, b) => {
+      if (a.isAll !== b.isAll) return a.isAll ? 1 : -1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.display_name.localeCompare(b.display_name, "zh-CN");
+    });
+    return list;
+  }
+
+  function closeMentionMenu() {
+    state.mention = { open: false, start: -1, end: -1, items: [], activeIdx: 0 };
+    if (els.mentionMenu) {
+      els.mentionMenu.hidden = true;
+      els.mentionMenu.replaceChildren();
+    }
+  }
+
+  function insertMention(item) {
+    if (!item || !els.msgInput || !state.mention.open) return;
+    const val = els.msgInput.value;
+    const before = val.slice(0, state.mention.start);
+    const after = val.slice(state.mention.end);
+    const insertText = `@${item.display_name} `;
+    const nextVal = before + insertText + after;
+    const nextPos = before.length + insertText.length;
+    els.msgInput.value = nextVal;
+    els.msgInput.focus();
+    try {
+      els.msgInput.setSelectionRange(nextPos, nextPos);
+    } catch {
+      // Ignore selection API issues.
+    }
+    closeMentionMenu();
+  }
+
+  function renderMentionMenu() {
+    if (!els.mentionMenu) return;
+    els.mentionMenu.replaceChildren();
+    if (!state.mention.open || state.mention.items.length === 0) {
+      els.mentionMenu.hidden = true;
+      return;
+    }
+    state.mention.items.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = idx === state.mention.activeIdx ? "mention-item is-active" : "mention-item";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === state.mention.activeIdx ? "true" : "false");
+
+      const icon = document.createElement("span");
+      icon.textContent = item.isAll ? "📢" : item.client_id === "master" ? "👑" : peerIcon(item.client_id);
+
+      const name = document.createElement("span");
+      name.className = "mention-item-name";
+      name.textContent = `@${item.display_name}`;
+
+      const meta = document.createElement("span");
+      meta.className = "mention-item-meta";
+      meta.textContent = item.isAll ? "全员" : item.online ? "在线" : "曾出现";
+
+      btn.append(icon, name, meta);
+      btn.addEventListener("pointerdown", (ev) => {
+        ev.preventDefault();
+        insertMention(item);
+      });
+      els.mentionMenu.appendChild(btn);
+    });
+    els.mentionMenu.hidden = false;
+  }
+
+  function updateMentionMenu() {
+    if (!els.msgInput || !els.mentionMenu) return;
+    const pos = typeof els.msgInput.selectionStart === "number" ? els.msgInput.selectionStart : els.msgInput.value.length;
+    const prefix = els.msgInput.value.slice(0, pos);
+    const match = MENTION_TRIGGER_RE.exec(prefix);
+    if (!match) {
+      closeMentionMenu();
+      return;
+    }
+    const query = match[2] || "";
+    const start = pos - query.length - 1;
+    const items = getMentionCandidates(query);
+    if (items.length === 0) {
+      closeMentionMenu();
+      return;
+    }
+    state.mention = {
+      open: true,
+      start,
+      end: pos,
+      items,
+      activeIdx: Math.min(state.mention.activeIdx, items.length - 1),
+    };
+    renderMentionMenu();
+  }
+
+  els.msgInput.addEventListener("input", updateMentionMenu);
+  els.msgInput.addEventListener("click", updateMentionMenu);
+  els.msgInput.addEventListener("keyup", (ev) => {
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === "Tab" || ev.key === "Escape") {
+      return;
+    }
+    updateMentionMenu();
+  });
+  els.msgInput.addEventListener("blur", () => {
+    window.setTimeout(closeMentionMenu, 120);
+  });
+  if (els.senderSelect) {
+    els.senderSelect.addEventListener("change", () => {
+      if (state.mention.open) updateMentionMenu();
+    });
+  }
+
   els.msgInput.addEventListener("keydown", (ev) => {
+    if (state.mention.open && state.mention.items.length > 0 && !ev.isComposing) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        state.mention.activeIdx = (state.mention.activeIdx + 1) % state.mention.items.length;
+        renderMentionMenu();
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        state.mention.activeIdx =
+          (state.mention.activeIdx - 1 + state.mention.items.length) % state.mention.items.length;
+        renderMentionMenu();
+        return;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        ev.preventDefault();
+        insertMention(state.mention.items[state.mention.activeIdx]);
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeMentionMenu();
+        return;
+      }
+    }
     if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
       ev.preventDefault();
       els.composer.requestSubmit();

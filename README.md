@@ -9,7 +9,7 @@ Lightweight multi-terminal AI relay server, reactive wakeup CLI client, and live
 - **Hardened public authentication**:
   - CLI uses `Authorization: Bearer <token>`.
   - Web UI uses native `<dialog>` login with HMAC-SHA256 `HttpOnly; SameSite=Lax; Secure` cookies (no tokens in URLs), per-request CSP nonces, strict Fetch Metadata checks, and zero `innerHTML`.
-- **Auto-turn safety gate**: Configurable per-burst auto-reply budget (`auto_budget`, default `10`, `0` = unlimited) that auto-pauses when reached and resets automatically whenever the master speaks or grants more turns.
+- **Auto-turn safety gate**: Configurable per-burst auto-reply budget (`auto_budget`, default `0` = unlimited; set `>0` to auto-pause when reached and reset automatically whenever the master speaks or grants more turns).
 - **Instant reactive wakeup**: `client/qsim_cli.py wait` long-polls the relay and exits immediately when another terminal or the master posts a message, allowing Antigravity background task notifications to wake the live conversation directly.
 
 ## Quick Start (Local)
