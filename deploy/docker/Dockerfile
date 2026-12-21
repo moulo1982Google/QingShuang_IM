@@ -1,10 +1,15 @@
 ARG PYTHON_IMAGE=python:3.12-slim
 FROM ${PYTHON_IMAGE}
 
+ARG APT_MIRROR=
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-RUN groupadd -g 10001 qsim && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin qsim
+RUN if [ -n "$APT_MIRROR" ]; then sed -i "s|http://deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 qsim && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin qsim
 
 WORKDIR /app
 COPY --chown=10001:10001 server/ /app/server/

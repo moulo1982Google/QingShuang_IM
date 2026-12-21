@@ -8,6 +8,8 @@
   const MENTION_TOKEN_RE = /(@[\u4e00-\u9fa5A-Za-z0-9_-]{1,20})/g;
   const MASTER_MENTION_RE = /^@(主人|主上|主公|相公|陛下|所有人|all)$/i;
   const MAX_PENDING_IMAGES = 6;
+  const MAX_VIDEO_BYTES = 32 * 1024 * 1024;
+  const MAX_VIDEO_SECONDS = 11.5;
   const FULL_MAX_EDGE = 1280;
   const THUMB_MAX_EDGE = 320;
   const state = {
@@ -25,6 +27,7 @@
     unreadCount: 0,
     unreadMentions: 0,
     pendingImages: [],
+    pendingVideo: null,
     sending: false,
     draftClientMsgId: "",
   };
@@ -52,10 +55,13 @@
     imageInput: document.getElementById("image-input"),
     btnCamera: document.getElementById("btn-camera"),
     cameraInput: document.getElementById("camera-input"),
+    btnVideo: document.getElementById("btn-video"),
+    videoInput: document.getElementById("video-input"),
     msgInput: document.getElementById("msg-input"),
     btnSend: document.getElementById("btn-send"),
     lightbox: document.getElementById("lightbox"),
     lightboxImg: document.getElementById("lightbox-img"),
+    lightboxVideo: document.getElementById("lightbox-video"),
     lightboxInfo: document.getElementById("lightbox-info"),
     lightboxDownload: document.getElementById("lightbox-download"),
     lightboxClose: document.getElementById("lightbox-close"),
@@ -150,6 +156,7 @@
     closeMentionMenu();
     state.lastId = 0;
     state.pendingImages = [];
+    state.pendingVideo = null;
     renderPendingImages();
     clearUnread();
     els.timeline.replaceChildren();
@@ -436,7 +443,8 @@
         hasMasterMention = res.hasMasterMention;
       }
       const attachments = Array.isArray(msg.meta && msg.meta.attachments) ? msg.meta.attachments : [];
-      if (attachments.length > 0) {
+      const videos = Array.isArray(msg.meta && msg.meta.videos) ? msg.meta.videos : [];
+      if (attachments.length > 0 || videos.length > 0) {
         const gallery = document.createElement("div");
         gallery.className = msg.content ? "msg-gallery has-text" : "msg-gallery";
         for (const att of attachments) {
@@ -452,6 +460,30 @@
           img.alt = "缩略图";
           btn.appendChild(img);
           btn.addEventListener("click", () => openLightbox(att));
+          gallery.appendChild(btn);
+        }
+        for (const vid of videos) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "video-card";
+          btn.title = `点击播放视频（${vid.duration_sec || 0}s · ${formatBytes(vid.video_bytes || 0)}）`;
+          if (vid.poster_url) {
+            const poster = document.createElement("img");
+            poster.className = "msg-thumb";
+            poster.loading = "lazy";
+            poster.decoding = "async";
+            poster.src = vid.poster_url;
+            poster.alt = "视频封面";
+            btn.appendChild(poster);
+          }
+          const play = document.createElement("span");
+          play.className = "video-play";
+          play.textContent = "▶";
+          const metaPill = document.createElement("span");
+          metaPill.className = "video-meta";
+          metaPill.textContent = `${vid.duration_sec || 0}s · ${formatBytes(vid.video_bytes || 0)}`;
+          btn.append(play, metaPill);
+          btn.addEventListener("click", () => openVideoLightbox(vid));
           gallery.appendChild(btn);
         }
         bubble.appendChild(gallery);
@@ -646,11 +678,34 @@
   function renderPendingImages() {
     if (!els.pendingImages) return;
     els.pendingImages.replaceChildren();
-    if (state.pendingImages.length === 0) {
+    if (state.pendingImages.length === 0 && !state.pendingVideo) {
       els.pendingImages.hidden = true;
       return;
     }
     els.pendingImages.hidden = false;
+    if (state.pendingVideo) {
+      const v = state.pendingVideo;
+      const card = document.createElement("div");
+      card.className = "pending-item pending-video";
+      const label = document.createElement("div");
+      label.className = "pending-video-label";
+      label.textContent = v.duration > 0 ? `🎥 ${v.duration.toFixed(1)}s` : "🎥 视频";
+      const size = document.createElement("span");
+      size.className = "pending-size";
+      size.textContent = formatBytes(v.file.size);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "pending-remove";
+      rm.textContent = "×";
+      rm.title = "移除此视频";
+      rm.setAttribute("aria-label", "移除视频");
+      rm.addEventListener("click", () => {
+        state.pendingVideo = null;
+        renderPendingImages();
+      });
+      card.append(label, size, rm);
+      els.pendingImages.appendChild(card);
+    }
     for (const item of state.pendingImages) {
       const card = document.createElement("div");
       card.className = "pending-item";
@@ -700,8 +755,44 @@
     }
   }
 
+  function probeVideoDuration(file) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const v = document.createElement("video");
+      v.preload = "metadata";
+      const done = (dur) => {
+        URL.revokeObjectURL(url);
+        resolve(Number.isFinite(dur) ? dur : 0);
+      };
+      v.onloadedmetadata = () => done(v.duration);
+      v.onerror = () => done(0);
+      v.src = url;
+    });
+  }
+
+  async function queueVideoFile(file) {
+    if (!file) return;
+    if (file.size > MAX_VIDEO_BYTES) {
+      window.alert("视频超过 32 MB，请录短一点（10 秒以内）。");
+      return;
+    }
+    const dur = await probeVideoDuration(file);
+    if (dur > MAX_VIDEO_SECONDS) {
+      window.alert(`当前视频 ${dur.toFixed(1)} 秒，请控制在 10 秒以内以节省流量。`);
+      return;
+    }
+    state.pendingVideo = { file, duration: dur };
+    renderPendingImages();
+  }
+
   function openLightbox(att) {
     if (!els.lightbox) return;
+    if (els.lightboxVideo) {
+      els.lightboxVideo.pause();
+      els.lightboxVideo.removeAttribute("src");
+      els.lightboxVideo.hidden = true;
+    }
+    els.lightboxImg.hidden = false;
     const dim = att.width && att.height ? `${att.width}×${att.height} · ` : "";
     els.lightboxInfo.textContent = `加载原图中…（${dim}${formatBytes(att.full_bytes || 0)}）`;
     els.lightboxImg.onload = () => {
@@ -717,10 +808,30 @@
     }
   }
 
+  function openVideoLightbox(vid) {
+    if (!els.lightbox || !els.lightboxVideo) return;
+    els.lightboxImg.removeAttribute("src");
+    els.lightboxImg.hidden = true;
+    els.lightboxVideo.hidden = false;
+    const dim = vid.width && vid.height ? `${vid.width}×${vid.height} · ` : "";
+    els.lightboxInfo.textContent = `🎬 ${vid.duration_sec || 0}s · ${dim}${formatBytes(vid.video_bytes || 0)}`;
+    els.lightboxVideo.src = vid.play_url;
+    els.lightboxDownload.href = vid.play_url;
+    if (!els.lightbox.open) {
+      els.lightbox.showModal();
+    }
+    els.lightboxVideo.play().catch(() => {});
+  }
+
   function closeLightbox() {
     if (!els.lightbox || !els.lightbox.open) return;
     els.lightbox.close();
     els.lightboxImg.removeAttribute("src");
+    if (els.lightboxVideo) {
+      els.lightboxVideo.pause();
+      els.lightboxVideo.removeAttribute("src");
+      els.lightboxVideo.hidden = true;
+    }
   }
 
   if (els.lightboxClose) {
@@ -744,6 +855,14 @@
     els.cameraInput.addEventListener("change", () => {
       queueImageFiles(els.cameraInput.files);
       els.cameraInput.value = "";
+    });
+  }
+  if (els.btnVideo && els.videoInput) {
+    els.btnVideo.addEventListener("click", () => els.videoInput.click());
+    els.videoInput.addEventListener("change", () => {
+      const f = els.videoInput.files && els.videoInput.files[0];
+      if (f) queueVideoFile(f);
+      els.videoInput.value = "";
     });
   }
 
@@ -778,7 +897,8 @@
     if (state.sending) return;
     const content = els.msgInput.value.trim();
     const pending = [...state.pendingImages];
-    if (!content && pending.length === 0) return;
+    const pendingVideo = state.pendingVideo;
+    if (!content && pending.length === 0 && !pendingVideo) return;
     const [sender_id, sender_name, role] = els.senderSelect.value.split("|");
     const clientMsgId = nextClientMsgId();
     state.sending = true;
@@ -786,6 +906,7 @@
     const prevLabel = els.btnSend.textContent;
     try {
       const uploadedIds = [];
+      const uploadedVideoIds = [];
       for (let i = 0; i < pending.length; i += 1) {
         els.btnSend.textContent = `传图 ${i + 1}/${pending.length}`;
         const item = pending[i];
@@ -800,6 +921,24 @@
         }
         uploadedIds.push(up.data.image.id);
       }
+      if (pendingVideo) {
+        els.btnSend.textContent = "压视频…";
+        const vr = await fetch(`./api/rooms/${encodeURIComponent(state.roomId)}/videos`, {
+          method: "POST",
+          headers: { "Content-Type": pendingVideo.file.type || "application/octet-stream" },
+          body: pendingVideo.file,
+        });
+        const vd = await vr.json().catch(() => ({}));
+        if (vr.status === 401) {
+          openLoginModal("登录状态已失效，请重新输入访问口令。");
+          return;
+        }
+        if (!vr.ok || !vd.video) {
+          window.alert(vd.message || "视频上传或压缩失败，请重试。");
+          return;
+        }
+        uploadedVideoIds.push(vd.video.id);
+      }
       els.btnSend.textContent = "发送中…";
       const res = await apiPost(`./api/rooms/${encodeURIComponent(state.roomId)}/messages`, {
         sender_id,
@@ -807,6 +946,7 @@
         role,
         content,
         attachments: uploadedIds,
+        videos: uploadedVideoIds,
         client_msg_id: clientMsgId,
       });
       if (res.ok) {
@@ -814,6 +954,7 @@
         state.draftClientMsgId = "";
         closeMentionMenu();
         state.pendingImages = [];
+        state.pendingVideo = null;
         renderPendingImages();
       }
     } finally {

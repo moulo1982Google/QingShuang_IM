@@ -7,20 +7,21 @@ services:
       dockerfile: deploy/docker/Dockerfile
       args:
         PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
+        APT_MIRROR: ${APT_MIRROR:-}
     image: qingshuang-im:local
     container_name: qingshuang-im
     user: "10001:10001"
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:size=16m,noexec,nosuid,nodev
+      - /tmp:size=64m,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 256m
-    cpus: 1.0
-    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1.5
+    pids_limit: 192
     env_file:
       - /etc/qingshuang-im/relay.env
     environment:

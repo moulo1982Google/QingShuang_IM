@@ -691,11 +691,75 @@ dialog.lightbox {
   overflow: auto;
 }
 
-.lightbox-stage img {
+.pending-video {
+  display: grid;
+  place-items: center;
+  width: 96px;
+}
+
+.pending-video-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  padding-bottom: 12px;
+}
+
+.video-card {
+  position: relative;
+  border: 1px solid var(--border);
+  background: #0f1419;
+  border-radius: 10px;
+  padding: 0;
+  overflow: hidden;
+  cursor: pointer;
+  display: block;
+  min-width: 140px;
+  min-height: 96px;
+}
+
+.video-card:hover {
+  border-color: var(--accent);
+}
+
+.video-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.58);
+  color: #fff;
+  font-size: 16px;
+  display: grid;
+  place-items: center;
+  padding-left: 2px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+.video-meta {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.lightbox-stage img,
+.lightbox-stage video {
   max-width: 100%;
   max-height: calc(92dvh - 84px);
   border-radius: 8px;
   display: block;
+}
+
+.lightbox-stage img[hidden],
+.lightbox-stage video[hidden] {
+  display: none;
 }
 
 .composer-row textarea {

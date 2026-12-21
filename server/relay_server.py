@@ -13,8 +13,11 @@ import os
 import re
 import secrets
 import signal
+import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -39,12 +42,45 @@ SESSION_TTL_SECONDS = 30 * 24 * 3600
 ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 SENDER_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
 IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+VIDEO_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 VALID_ROLES = {"agent", "master", "system"}
 DEFAULT_IMAGE_MAX_BYTES = 6 * 1024 * 1024
+DEFAULT_VIDEO_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_VIDEO_MAX_SECONDS = 10.0
 DEFAULT_UPLOAD_QUOTA_MB = 4096
 MAX_IMAGES_PER_MESSAGE = 6
+MAX_VIDEOS_PER_MESSAGE = 1
 MAX_JSON_BODY = 65536
 MAX_JSON_IMAGE_BODY = 14 * 1024 * 1024
+
+
+def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None | str:
+    """Parse single RFC 7233 byte range.
+
+    Returns (start, end) inclusive, None if header absent/unsupported, or 'invalid' for HTTP 416.
+    """
+    hdr = (range_header or "").strip()
+    if not hdr or not hdr.startswith("bytes="):
+        return None
+    spec = hdr[6:].split(",", 1)[0].strip()
+    if "-" not in spec or file_size <= 0:
+        return "invalid"
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            if suffix <= 0:
+                return "invalid"
+            start = max(0, file_size - suffix)
+            return start, file_size - 1
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+    except ValueError:
+        return "invalid"
+    if start < 0 or start >= file_size or end < start:
+        return "invalid"
+    return start, min(end, file_size - 1)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = REPO_ROOT / "web"
@@ -83,6 +119,7 @@ class RelayStore:
         self._cond = threading.Condition(self._lock)
         self._seq = 0
         self._recent_client_msgs: dict[tuple[str, str, str], tuple[float, int]] = {}
+        self._transcode_sem = threading.Semaphore(1)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -138,6 +175,20 @@ class RelayStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_images_room_created
                     ON images(room_id, created_at);
+                CREATE TABLE IF NOT EXISTS videos (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    poster_mime TEXT NOT NULL,
+                    video_bytes INTEGER NOT NULL,
+                    poster_bytes INTEGER NOT NULL,
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_videos_room_created
+                    ON videos(room_id, created_at);
                 """
             )
             self._ensure_room_locked(DEFAULT_ROOM_ID, DEFAULT_ROOM_TITLE)
@@ -355,26 +406,52 @@ class RelayStore:
             "full_url": f"./api/rooms/{row['room_id']}/images/{img_id}/full",
         }
 
+    def _video_to_attachment(self, row: sqlite3.Row) -> dict[str, Any]:
+        vid = row["id"]
+        return {
+            "id": vid,
+            "kind": "video",
+            "mime": row["mime"],
+            "poster_mime": row["poster_mime"],
+            "video_bytes": int(row["video_bytes"]),
+            "poster_bytes": int(row["poster_bytes"]),
+            "width": int(row["width"]),
+            "height": int(row["height"]),
+            "duration_sec": round(float(row["duration_sec"]), 1),
+            "poster_url": f"./api/rooms/{row['room_id']}/videos/{vid}/poster",
+            "play_url": f"./api/rooms/{row['room_id']}/videos/{vid}/play",
+        }
+
     def _enforce_upload_quota_locked(self) -> None:
-        rows = self._conn.execute(
-            "SELECT id, room_id, full_ext, thumb_ext, full_bytes, thumb_bytes FROM images ORDER BY created_at ASC, id ASC"
+        img_rows = self._conn.execute(
+            "SELECT 'img' AS kind, id, room_id, full_ext AS e1, thumb_ext AS e2, full_bytes AS b1, thumb_bytes AS b2, created_at FROM images"
         ).fetchall()
-        total = sum(int(r["full_bytes"]) + int(r["thumb_bytes"]) for r in rows)
+        vid_rows = self._conn.execute(
+            "SELECT 'vid' AS kind, id, room_id, 'mp4' AS e1, 'jpg' AS e2, video_bytes AS b1, poster_bytes AS b2, created_at FROM videos"
+        ).fetchall()
+        rows = sorted(list(img_rows) + list(vid_rows), key=lambda r: (r["created_at"], r["id"]))
+        total = sum(int(r["b1"]) + int(r["b2"]) for r in rows)
         if total <= self.upload_quota_bytes:
             return
         for r in rows:
             if total <= self.upload_quota_bytes:
                 break
             room_dir = self.uploads_dir / r["room_id"]
-            for name in (f"{r['id']}_full.{r['full_ext']}", f"{r['id']}_thumb.{r['thumb_ext']}"):
+            names = (
+                (f"{r['id']}_full.{r['e1']}", f"{r['id']}_thumb.{r['e2']}")
+                if r["kind"] == "img"
+                else (f"{r['id']}.mp4", f"{r['id']}_poster.jpg")
+            )
+            for name in names:
                 fp = room_dir / name
                 try:
                     if fp.is_file():
                         fp.unlink()
                 except OSError:
                     pass
-            self._conn.execute("DELETE FROM images WHERE id = ?", (r["id"],))
-            total -= int(r["full_bytes"]) + int(r["thumb_bytes"])
+            table = "images" if r["kind"] == "img" else "videos"
+            self._conn.execute(f"DELETE FROM {table} WHERE id = ?", (r["id"],))
+            total -= int(r["b1"]) + int(r["b2"])
 
     def save_image(
         self,
@@ -474,6 +551,185 @@ class RelayStore:
             return None
         return fp, mime
 
+    def save_video(self, room_id: str, raw_bytes: bytes) -> tuple[bool, int, dict[str, Any]]:
+        if not raw_bytes or len(raw_bytes) > DEFAULT_VIDEO_MAX_BYTES:
+            return False, HTTPStatus.BAD_REQUEST, {
+                "error": "invalid_video_size",
+                "message": "Video must be between 1 B and 32 MB.",
+            }
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            return False, HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "video_unavailable",
+                "message": "Server ffmpeg/ffprobe is not installed.",
+            }
+        if not self._transcode_sem.acquire(timeout=15.0):
+            return False, HTTPStatus.TOO_MANY_REQUESTS, {
+                "error": "transcoder_busy",
+                "message": "Another video is being compressed. Please retry shortly.",
+            }
+        vid = secrets.token_hex(16)
+        room_dir = self.uploads_dir / room_id
+        room_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = room_dir / f"{vid}.mp4"
+        out_poster = room_dir / f"{vid}_poster.jpg"
+        try:
+            with tempfile.TemporaryDirectory(prefix="qsim_vid_") as td:
+                in_path = Path(td) / "input.bin"
+                tmp_mp4 = Path(td) / "out.mp4"
+                tmp_poster = Path(td) / "poster.jpg"
+                in_path.write_bytes(raw_bytes)
+
+                probe = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-v", "error",
+                        "-select_streams", "v:0",
+                        "-show_entries", "stream=codec_type",
+                        "-of", "csv=p=0",
+                        str(in_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if probe.returncode != 0 or "video" not in (probe.stdout or ""):
+                    return False, HTTPStatus.BAD_REQUEST, {
+                        "error": "unsupported_video",
+                        "message": "Uploaded file does not contain a readable video stream.",
+                    }
+
+                enc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-i", str(in_path),
+                        "-t", str(int(DEFAULT_VIDEO_MAX_SECONDS)),
+                        "-vf", "scale='min(540,iw)':-2",
+                        "-c:v", "libx264",
+                        "-preset", "veryfast",
+                        "-crf", "28",
+                        "-pix_fmt", "yuv420p",
+                        "-c:a", "aac",
+                        "-b:a", "64k",
+                        "-ac", "1",
+                        "-movflags", "+faststart",
+                        "-threads", "1",
+                        str(tmp_mp4),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if enc.returncode != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size == 0:
+                    return False, HTTPStatus.BAD_REQUEST, {
+                        "error": "transcode_failed",
+                        "message": "Failed to compress video.",
+                    }
+
+                meta_probe = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-v", "error",
+                        "-select_streams", "v:0",
+                        "-show_entries", "stream=width,height:format=duration",
+                        "-of", "json",
+                        str(tmp_mp4),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                width, height, duration = 0, 0, 0.0
+                if meta_probe.returncode == 0 and meta_probe.stdout:
+                    try:
+                        parsed = json.loads(meta_probe.stdout)
+                        st0 = (parsed.get("streams") or [{}])[0]
+                        width = int(st0.get("width") or 0)
+                        height = int(st0.get("height") or 0)
+                        duration = float((parsed.get("format") or {}).get("duration") or 0.0)
+                    except Exception:
+                        pass
+
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-i", str(tmp_mp4),
+                        "-frames:v", "1",
+                        "-vf", "scale='min(480,iw)':-2",
+                        "-q:v", "4",
+                        str(tmp_poster),
+                    ],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                shutil.move(str(tmp_mp4), str(out_mp4))
+                poster_bytes = 0
+                if tmp_poster.is_file() and tmp_poster.stat().st_size > 0:
+                    shutil.move(str(tmp_poster), str(out_poster))
+                    poster_bytes = out_poster.stat().st_size
+                video_bytes = out_mp4.stat().st_size
+        except subprocess.TimeoutExpired:
+            for p in (out_mp4, out_poster):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+            return False, HTTPStatus.REQUEST_TIMEOUT, {"error": "transcode_timeout", "message": "Video compression timed out."}
+        except OSError as exc:
+            for p in (out_mp4, out_poster):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+            return False, HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "disk_write_failed", "message": str(exc)}
+        finally:
+            self._transcode_sem.release()
+
+        now_iso = utc_now_iso()
+        with self._lock:
+            self._ensure_room_locked(room_id)
+            self._conn.execute(
+                """
+                INSERT INTO videos(id, room_id, mime, poster_mime, video_bytes, poster_bytes, width, height, duration_sec, created_at)
+                VALUES (?, ?, 'video/mp4', 'image/jpeg', ?, ?, ?, ?, ?, ?)
+                """,
+                (vid, room_id, video_bytes, poster_bytes, width, height, duration, now_iso),
+            )
+            self._enforce_upload_quota_locked()
+            row = self._conn.execute(
+                "SELECT id, room_id, mime, poster_mime, video_bytes, poster_bytes, width, height, duration_sec FROM videos WHERE id = ?",
+                (vid,),
+            ).fetchone()
+            self._conn.commit()
+        if row is None:
+            return False, HTTPStatus.INSUFFICIENT_STORAGE, {"error": "quota_evicted", "message": "Video exceeded storage quota."}
+        return True, HTTPStatus.CREATED, {"video": self._video_to_attachment(row)}
+
+    def get_video_file(self, room_id: str, vid: str, variant: str) -> tuple[Path, str] | None:
+        if not VIDEO_ID_RE.match(vid) or variant not in {"poster", "play"}:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, room_id, mime, poster_mime FROM videos WHERE id = ? AND room_id = ?",
+                (vid, room_id),
+            ).fetchone()
+        if row is None:
+            return None
+        if variant == "poster":
+            fp = self.uploads_dir / room_id / f"{vid}_poster.jpg"
+            return (fp, row["poster_mime"]) if fp.is_file() else None
+        fp = self.uploads_dir / room_id / f"{vid}.mp4"
+        return (fp, row["mime"]) if fp.is_file() else None
+
     def post_message(
         self,
         room_id: str,
@@ -484,13 +740,17 @@ class RelayStore:
         meta: dict[str, Any] | None = None,
         force: bool = False,
         attachment_ids: list[str] | None = None,
+        video_ids: list[str] | None = None,
         client_msg_id: str = "",
     ) -> tuple[bool, dict[str, Any]]:
         content_clean = content.strip()
         clean_att_ids = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
+        clean_vid_ids = [str(v).strip() for v in (video_ids or []) if str(v).strip()]
         if len(clean_att_ids) > MAX_IMAGES_PER_MESSAGE:
             return False, {"error": "too_many_images", "message": f"At most {MAX_IMAGES_PER_MESSAGE} images per message."}
-        if not content_clean and not clean_att_ids:
+        if len(clean_vid_ids) > MAX_VIDEOS_PER_MESSAGE:
+            return False, {"error": "too_many_videos", "message": f"At most {MAX_VIDEOS_PER_MESSAGE} video per message."}
+        if not content_clean and not clean_att_ids and not clean_vid_ids:
             return False, {"error": "empty_content", "message": "Message content cannot be empty."}
         if len(content_clean) > MAX_CONTENT_LEN:
             return False, {
@@ -551,9 +811,23 @@ class RelayStore:
                     return False, {"error": "image_not_found", "message": f"Image not found in room: {img_id}"}
                 verified_attachments.append(self._image_to_attachment(img_row))
 
+            verified_videos: list[dict[str, Any]] = []
+            for vid in clean_vid_ids:
+                if not VIDEO_ID_RE.match(vid):
+                    return False, {"error": "invalid_video_id", "message": f"Invalid video ID: {vid}"}
+                vid_row = self._conn.execute(
+                    "SELECT id, room_id, mime, poster_mime, video_bytes, poster_bytes, width, height, duration_sec FROM videos WHERE id = ? AND room_id = ?",
+                    (vid, room_id),
+                ).fetchone()
+                if vid_row is None:
+                    return False, {"error": "video_not_found", "message": f"Video not found in room: {vid}"}
+                verified_videos.append(self._video_to_attachment(vid_row))
+
             merged_meta = dict(meta or {})
             if verified_attachments:
                 merged_meta["attachments"] = verified_attachments
+            if verified_videos:
+                merged_meta["videos"] = verified_videos
             meta_str = json.dumps(merged_meta, ensure_ascii=False)
             cur = self._conn.execute(
                 """
@@ -654,6 +928,16 @@ class RelayStore:
                         except OSError:
                             pass
                 self._conn.execute("DELETE FROM images WHERE room_id = ?", (room_id,))
+                vid_rows = self._conn.execute("SELECT id FROM videos WHERE room_id = ?", (room_id,)).fetchall()
+                for vr in vid_rows:
+                    for name in (f"{vr['id']}.mp4", f"{vr['id']}_poster.jpg"):
+                        fp = room_dir / name
+                        try:
+                            if fp.is_file():
+                                fp.unlink()
+                        except OSError:
+                            pass
+                self._conn.execute("DELETE FROM videos WHERE room_id = ?", (room_id,))
                 cur_used = 0
                 paused = False
             else:
@@ -1035,6 +1319,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             f"script-src 'nonce-{nonce}' 'strict-dynamic' 'self' 'report-sample'; "
             f"style-src 'self'; "
             f"img-src 'self' data: blob:; "
+            f"media-src 'self' blob:; "
             f"connect-src 'self'; "
             f"object-src 'none'; "
             f"base-uri 'none'; "
@@ -1213,6 +1498,74 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        # /api/rooms/<room_id>/videos/<vid>/<variant>
+        if len(parts) == 6 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "videos":
+            room_id, vid, variant = parts[2], parts[4], parts[5]
+            if not ROOM_ID_RE.match(room_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+            if not SessionSigner.can_access_room(principal, room_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "room_forbidden"})
+                return
+            found = self.relay.store.get_video_file(room_id, vid, variant)
+            if found is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "video_not_found"})
+                return
+            fp, mime = found
+            file_size = fp.stat().st_size
+            if variant == "poster":
+                body = fp.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self._send_common_security_headers()
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            parsed_range = parse_byte_range(self.headers.get("Range", ""), file_size)
+            if parsed_range == "invalid":
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self._send_common_security_headers()
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if parsed_range is not None:
+                start, end = parsed_range
+                length = end - start + 1
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self._send_common_security_headers()
+                self.send_header("Content-Type", mime)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+            else:
+                start, length = 0, file_size
+                self.send_response(HTTPStatus.OK)
+                self._send_common_security_headers()
+                self.send_header("Content-Type", mime)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+            with fp.open("rb") as fh:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(65536, left))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        return
+                    left -= len(chunk)
+            return
+
         # /api/rooms/<room_id>/<action>
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms":
             room_id, action = parts[2], parts[3]
@@ -1375,6 +1728,27 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
                 return
 
+            if action == "videos":
+                try:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_content_length"})
+                    return
+                if clen <= 0 or clen > DEFAULT_VIDEO_MAX_BYTES:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_video_size", "message": "Video must be between 1 B and 32 MB."},
+                        extra_headers=[("Connection", "close")],
+                    )
+                    return
+                raw_video = self.rfile.read(clen)
+                ok_vid, status_code, res = self.relay.store.save_video(room_id=room_id, raw_bytes=raw_video)
+                if not ok_vid:
+                    self._send_json(status_code, {"ok": False, **res})
+                    return
+                self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
+                return
+
             ok, data = self._read_json_body()
             if not ok:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
@@ -1391,6 +1765,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
                 force = bool(data.get("force", False))
                 att_ids = data.get("attachments") if isinstance(data.get("attachments"), list) else []
+                vid_ids = data.get("videos") if isinstance(data.get("videos"), list) else []
                 client_msg_id = str(data.get("client_msg_id", "")).strip()
                 ok_post, res = self.relay.store.post_message(
                     room_id=room_id,
@@ -1401,6 +1776,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                     meta=meta,
                     force=force,
                     attachment_ids=att_ids,
+                    video_ids=vid_ids,
                     client_msg_id=client_msg_id,
                 )
                 if not ok_post:

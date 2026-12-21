@@ -64,6 +64,8 @@
           <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
           <button id="btn-camera" type="button" class="btn btn-icon" title="拍照上传" aria-label="拍照上传">📷</button>
           <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+          <button id="btn-video" type="button" class="btn btn-icon" title="录制或选择 10 秒短视频（自动压缩）" aria-label="短视频">🎥</button>
+          <input id="video-input" type="file" accept="video/mp4,video/quicktime,video/webm,video/*" capture="environment" hidden>
         </div>
         <span class="hint">Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴图片</span>
       </div>
@@ -86,6 +88,7 @@
     </div>
     <div class="lightbox-stage">
       <img id="lightbox-img" alt="原图预览">
+      <video id="lightbox-video" controls playsinline preload="auto" hidden></video>
     </div>
   </dialog>
 

@@ -35,6 +35,7 @@ docker compose up -d --build
 ### One-Command Rollback to `systemd`
 ```bash
 cd /opt/qingshuang-im/deploy/docker && docker compose down
+# If your original systemd unit ran as a user other than root/10001, chown /data/qingshuang-im back first.
 systemctl enable --now qingshuang-im.service
 ```
 

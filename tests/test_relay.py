@@ -754,6 +754,95 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertEqual(st_l, 200)
         self.assertEqual(len(json.loads(raw_l)["messages"]), 1)
 
+    def test_byte_range_parser_and_video_assets(self) -> None:
+        self.assertIsNone(relay_server.parse_byte_range("", 100))
+        self.assertEqual(relay_server.parse_byte_range("bytes=0-9", 100), (0, 9))
+        self.assertEqual(relay_server.parse_byte_range("bytes=90-", 100), (90, 99))
+        self.assertEqual(relay_server.parse_byte_range("bytes=-10", 100), (90, 99))
+        self.assertEqual(relay_server.parse_byte_range("bytes=0-999", 100), (0, 99))
+        self.assertEqual(relay_server.parse_byte_range("bytes=100-110", 100), "invalid")
+        self.assertEqual(relay_server.parse_byte_range("bytes=20-10", 100), "invalid")
+        self.assertEqual(relay_server.parse_byte_range("bytes=-0", 100), "invalid")
+
+        st_idx, hdrs_idx, raw_idx = self._req("GET", "/", auth=False)
+        self.assertEqual(st_idx, 200)
+        self.assertIn("media-src 'self'", hdrs_idx.get("Content-Security-Policy", ""))
+        self.assertIn('id="video-input"', raw_idx.decode("utf-8"))
+        st_js, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
+        self.assertEqual(st_js, 200)
+        js_text = raw_js.decode("utf-8")
+        self.assertIn("btnVideo", js_text)
+        self.assertIn("openVideoLightbox", js_text)
+        self.assertNotIn("innerHTML", js_text)
+
+    def test_video_upload_transcode_range_206(self) -> None:
+        import shutil
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg not installed in this environment")
+        src_mp4 = Path(self._tmpdir.name) / "src.mp4"
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1",
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+                "-shortest",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                str(src_mp4),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+        raw_bytes = src_mp4.read_bytes()
+        req = urllib.request.Request(
+            f"{self.base_url}/api/rooms/east-wing/videos",
+            data=raw_bytes,
+            headers={"Authorization": f"Bearer {TEST_TOKEN}", "Content-Type": "video/mp4"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            self.assertEqual(resp.status, 201)
+            vid_meta = json.loads(resp.read().decode("utf-8"))["video"]
+        vid_id = vid_meta["id"]
+        self.assertGreater(vid_meta["video_bytes"], 0)
+        self.assertGreater(vid_meta["poster_bytes"], 0)
+
+        # Poster loads cleanly
+        st_p, hdrs_p, body_p = self._req("GET", f"/api/rooms/east-wing/videos/{vid_id}/poster")
+        self.assertEqual(st_p, 200)
+        self.assertEqual(hdrs_p.get("Content-Type"), "image/jpeg")
+        self.assertGreater(len(body_p), 0)
+
+        # Range request returns 206 Partial Content (required by iPhone Safari)
+        st_r, hdrs_r, body_r = self._req(
+            "GET",
+            f"/api/rooms/east-wing/videos/{vid_id}/play",
+            headers={"Range": "bytes=0-15"},
+        )
+        self.assertEqual(st_r, 206)
+        self.assertEqual(len(body_r), 16)
+        self.assertTrue(hdrs_r.get("Content-Range", "").startswith("bytes 0-15/"))
+        self.assertEqual(hdrs_r.get("Accept-Ranges"), "bytes")
+
+        # Out-of-range returns 416
+        st_416, _, _ = self._req(
+            "GET",
+            f"/api/rooms/east-wing/videos/{vid_id}/play",
+            headers={"Range": "bytes=99999999-"},
+        )
+        self.assertEqual(st_416, 416)
+
+        # Video-only message accepted
+        st_m, _, raw_m = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "", "videos": [vid_id]},
+        )
+        self.assertEqual(st_m, 201)
+        self.assertEqual(json.loads(raw_m)["message"]["meta"]["videos"][0]["id"], vid_id)
+
 
 if __name__ == "__main__":
     unittest.main()

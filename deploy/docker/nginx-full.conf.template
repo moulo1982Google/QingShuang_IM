@@ -43,6 +43,6 @@ server {
         proxy_connect_timeout 5s;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
-        client_max_body_size 15m;
+        client_max_body_size 35m;
     }
 }
