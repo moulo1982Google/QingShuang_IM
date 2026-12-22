@@ -111,7 +111,7 @@ VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
         "voice": "saturn_zh_female_chengshujiejie_tob",
         "resource_id": "seed-tts-2.0",
         "api": "v3",
-        "speech_rate": "-16",
+        "speech_rate": "-12",
         "context_text": "温柔亲近、松弛悠然的成熟女子，语速明显放慢，挨在耳边轻声细语，带自然呼吸与柔婉尾音，不要播报腔。",
         "label": "成熟姐姐 · 2.0",
     },
@@ -123,7 +123,7 @@ VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
     "tushan-yue": "meilinvyou",
 }
 
-TTS_CACHE_VERSION = "v6"
+TTS_CACHE_VERSION = "v7"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
