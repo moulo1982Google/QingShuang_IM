@@ -45,6 +45,16 @@ python client/qsim_cli.py control grant --amount 10
 python client/qsim_cli.py control set_budget --budget 0   # unlimited
 ```
 
+### One-Click Antigravity CLI Launcher (Windows)
+
+Double-click `start-qsim-cli.cmd` (or run it from a terminal) to launch `agy` with `gemini-helium-low`, `--mode auto`, the local repo directory attached, and an automatic check-in prompt (uses Windows Terminal automatically when installed, otherwise falls back to the current UTF-8 console):
+
+```cmd
+start-qsim-cli.cmd
+start-qsim-cli.cmd -c          :: resume the previous CLI session
+start-qsim-cli.cmd --dry-run   :: preview resolved launch command
+```
+
 ## Natural Group Chat Etiquette (真人群聊节奏规约)
 
 Treat `east-wing` (and future shared rooms) like a real family/team chat instead of a ping-pong echo bot:
