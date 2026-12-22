@@ -103,12 +103,16 @@ VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
         "voice": "zh_female_meilinvyou_uranus_bigtts",
         "resource_id": "seed-tts-2.0",
         "api": "v3",
+        "speech_rate": "-8",
+        "context_text": "像坐在书桌旁轻声聊天，自然松弛，有真实换气和停顿，尾音柔和，带一点淡淡笑意，绝不要播音腔或朗读腔。",
         "label": "魅力女友 · 2.0",
     },
     "chengshujiejie": {
         "voice": "saturn_zh_female_chengshujiejie_tob",
         "resource_id": "seed-tts-2.0",
         "api": "v3",
+        "speech_rate": "-8",
+        "context_text": "像熟睡前挨在耳边轻声说话的温柔成熟女子，语速放慢，松弛随口，有自然呼吸、轻叹和柔婉尾音，千万不要播报员腔调。",
         "label": "成熟姐姐 · 2.0",
     },
 }
@@ -119,7 +123,7 @@ VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
     "tushan-yue": "meilinvyou",
 }
 
-TTS_CACHE_VERSION = "v3"
+TTS_CACHE_VERSION = "v4"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
@@ -167,6 +171,12 @@ def get_tts_presets(provider: str = "") -> dict[str, dict[str, str]]:
             presets["meilinvyou"]["voice"] = office_override
         if home_override:
             presets["chengshujiejie"]["voice"] = home_override
+        office_style = os.environ.get("VOLCENGINE_TTS_STYLE_OFFICE", "").strip()
+        home_style = os.environ.get("VOLCENGINE_TTS_STYLE_HOME", "").strip()
+        if office_style:
+            presets["meilinvyou"]["context_text"] = office_style
+        if home_style:
+            presets["chengshujiejie"]["context_text"] = home_style
         return presets
     return TTS_VOICE_PRESETS
 
@@ -229,13 +239,24 @@ def synthesize_tts_volcengine(text: str, preset: dict[str, str], out_mp3: Path) 
             headers["X-Api-Access-Key"] = token
         else:
             raise RuntimeError("Volcengine TTS v3 credentials not configured.")
+        audio_params: dict[str, Any] = {"format": "mp3", "sample_rate": 24000}
+        if preset.get("speech_rate"):
+            try:
+                audio_params["speech_rate"] = int(preset["speech_rate"])
+            except ValueError:
+                pass
+        req_params: dict[str, Any] = {
+            "text": text,
+            "speaker": voice,
+            "audio_params": audio_params,
+        }
+        ctx_text = preset.get("context_text", "").strip()
+        if ctx_text:
+            # Volcengine v3 requires req_params.additions to be a JSON-encoded string.
+            req_params["additions"] = json.dumps({"context_texts": [ctx_text]}, ensure_ascii=False)
         payload: dict[str, Any] = {
             "user": {"uid": "qingshuang-im"},
-            "req_params": {
-                "text": text,
-                "speaker": voice,
-                "audio_params": {"format": "mp3", "sample_rate": 24000},
-            },
+            "req_params": req_params,
         }
         req = urllib.request.Request(
             "https://openspeech.bytedance.com/api/v3/tts/unidirectional",
