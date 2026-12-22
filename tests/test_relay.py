@@ -960,6 +960,63 @@ class RelayServerTestCase(unittest.TestCase):
         finally:
             self.httpd.store._tts_synthesizer = orig_synth
 
+        # Env override precedence and Volcengine routing / unconfigured 503
+        import os
+        saved_env = {k: os.environ.get(k) for k in ("QINGSHUANG_IM_TTS_PROVIDER", "QINGSHUANG_IM_TTS_VOICE", "VOLCENGINE_TTS_APPID", "VOLCENGINE_TTS_TOKEN", "VOLCENGINE_TTS_API_KEY")}
+        orig_volc = self.httpd.store._tts_volcengine_synthesizer
+        volc_calls: list[tuple[str, str]] = []
+
+        def fake_volc(text: str, preset: dict[str, str], out_mp3: Path) -> None:
+            volc_calls.append((text, preset["voice"]))
+            out_mp3.write_bytes(fake_mp3)
+
+        try:
+            os.environ["QINGSHUANG_IM_TTS_VOICE"] = "xiaochen"
+            pk, _ = relay_server.resolve_tts_preset("qingshuang-office", "", provider="edge")
+            self.assertEqual(pk, "xiaochen")
+            os.environ.pop("QINGSHUANG_IM_TTS_VOICE", None)
+
+            os.environ["QINGSHUANG_IM_TTS_PROVIDER"] = "volcengine"
+            for k in ("VOLCENGINE_TTS_APPID", "VOLCENGINE_TTS_TOKEN", "VOLCENGINE_TTS_API_KEY"):
+                os.environ.pop(k, None)
+            st_503, _, _ = self._req("GET", f"/api/rooms/east-wing/messages/{msg_id}/tts")
+            self.assertEqual(st_503, 503)
+
+            os.environ["VOLCENGINE_TTS_APPID"] = "test-app"
+            os.environ["VOLCENGINE_TTS_TOKEN"] = "test-tok"
+            self.httpd.store._tts_volcengine_synthesizer = fake_volc
+            st_vo, _, body_vo = self._req("GET", f"/api/rooms/east-wing/messages/{msg_id}/tts")
+            self.assertEqual(st_vo, 200)
+            self.assertEqual(body_vo, fake_mp3)
+            self.assertEqual(volc_calls[0][1], "zh_female_meilinvyou_emo_v2_mars_bigtts")
+
+            st_h, _, raw_h = self._req(
+                "POST",
+                "/api/rooms/east-wing/messages",
+                body={"sender_id": "qingshuang-home", "sender_name": "家里青霜", "role": "agent", "content": "相公早安。"},
+            )
+            self.assertEqual(st_h, 201)
+            home_mid = json.loads(raw_h)["message"]["id"]
+            st_vh, _, _ = self._req("GET", f"/api/rooms/east-wing/messages/{home_mid}/tts")
+            self.assertEqual(st_vh, 200)
+            self.assertEqual(volc_calls[1][1], "saturn_zh_female_chengshujiejie_tob")
+
+            # Raw exception string must not leak to client
+            def boom_volc(text: str, preset: dict[str, str], out_mp3: Path) -> None:
+                raise RuntimeError("SECRET_INTERNAL_TOKEN_LEAK")
+
+            self.httpd.store._tts_volcengine_synthesizer = boom_volc
+            st_err, _, raw_err = self._req("GET", f"/api/rooms/east-wing/messages/{home_mid}/tts?voice=meilinvyou")
+            self.assertEqual(st_err, 502)
+            self.assertNotIn("SECRET_INTERNAL_TOKEN_LEAK", raw_err.decode("utf-8"))
+        finally:
+            self.httpd.store._tts_volcengine_synthesizer = orig_volc
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_audio_upload_transcode_range_206(self) -> None:
         import shutil
         ffmpeg = shutil.which("ffmpeg")

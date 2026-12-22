@@ -10,7 +10,7 @@ RUN if [ -n "$APT_MIRROR" ]; then sed -i "s|http://deb.debian.org|${APT_MIRROR}|
     && apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
-    && if [ -n "$PIP_INDEX_URL" ]; then pip install --no-cache-dir -i "$PIP_INDEX_URL" edge-tts; else pip install --no-cache-dir edge-tts; fi \
+    && if [ -n "$PIP_INDEX_URL" ]; then pip install --no-cache-dir -i "$PIP_INDEX_URL" edge-tts==7.4.2; else pip install --no-cache-dir edge-tts==7.4.2; fi \
     && groupadd -g 10001 qsim && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin qsim
 
 WORKDIR /app

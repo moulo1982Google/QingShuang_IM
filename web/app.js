@@ -901,12 +901,12 @@
       if (wasActive) window.alert("语音合成失败或暂不可用，请稍后重试。");
     });
     audio.src = `./api/rooms/${encodeURIComponent(state.roomId)}/messages/${msg.id}/tts`;
-    audio.play().catch(() => {
-      if (state.ttsBtn === btn) {
-        btn.textContent = "⏹";
-        btn.classList.remove("loading");
-        btn.classList.add("playing");
-        btn.disabled = false;
+    audio.play().catch((err) => {
+      if (state.ttsBtn !== btn) return;
+      const isBlocked = err && (err.name === "NotAllowedError" || err.name === "AbortError");
+      stopTtsPlayback();
+      if (isBlocked) {
+        btn.title = "浏览器拦截了自动播放，请再点一次播放";
       }
     });
   }

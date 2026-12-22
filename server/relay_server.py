@@ -21,6 +21,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
+import uuid
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -64,8 +67,8 @@ TTS_RATE_WINDOW_SECONDS = 60.0
 TTS_VOICE_PRESETS: dict[str, dict[str, str]] = {
     "xiaoxiao": {
         "voice": "zh-CN-XiaoxiaoNeural",
-        "rate": "-4%",
-        "pitch": "-1Hz",
+        "rate": "+0%",
+        "pitch": "+0Hz",
         "label": "晓晓 · 温润女声",
     },
     "xiaoyi": {
@@ -74,11 +77,11 @@ TTS_VOICE_PRESETS: dict[str, dict[str, str]] = {
         "pitch": "+0Hz",
         "label": "晓伊 · 清冽女声",
     },
-    "xiaobei": {
-        "voice": "zh-CN-liaoning-XiaobeiNeural",
-        "rate": "-2%",
+    "xiaochen": {
+        "voice": "zh-TW-HsiaoChenNeural",
+        "rate": "+0%",
         "pitch": "+0Hz",
-        "label": "晓北 · 爽利自然",
+        "label": "晓臻 · 柔婉女声",
     },
     "yunxi": {
         "voice": "zh-CN-YunxiNeural",
@@ -94,6 +97,30 @@ DEFAULT_SENDER_VOICE_PRESETS: dict[str, str] = {
     "tushan-yue": "xiaoyi",
     "master": "yunxi",
 }
+
+VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
+    "meilinvyou": {
+        "voice": "zh_female_meilinvyou_emo_v2_mars_bigtts",
+        "emotion": "neutral",
+        "emotion_scale": "3.0",
+        "api": "v1",
+        "label": "魅力女友 · 多情感平和",
+    },
+    "chengshujiejie": {
+        "voice": "saturn_zh_female_chengshujiejie_tob",
+        "resource_id": "seed-tts-2.0",
+        "api": "v3",
+        "label": "成熟姐姐 · 2.0 通用",
+    },
+}
+
+VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
+    "qingshuang-office": "meilinvyou",
+    "qingshuang-home": "chengshujiejie",
+    "tushan-yue": "meilinvyou",
+}
+
+TTS_CACHE_VERSION = "v2"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
@@ -127,18 +154,48 @@ def clean_text_for_tts(text: str, max_chars: int = TTS_MAX_CHARS) -> str:
     return s
 
 
-def resolve_tts_preset(sender_id: str, requested_preset: str = "") -> tuple[str, dict[str, str]]:
-    """Resolve a whitelisted TTS voice preset for a sender."""
+def active_tts_provider() -> str:
+    return os.environ.get("QINGSHUANG_IM_TTS_PROVIDER", "edge").strip().lower() or "edge"
+
+
+def get_tts_presets(provider: str = "") -> dict[str, dict[str, str]]:
+    prov = (provider or active_tts_provider()).strip().lower()
+    if prov == "volcengine":
+        office_override = os.environ.get("VOLCENGINE_TTS_VOICE_OFFICE", "").strip()
+        home_override = os.environ.get("VOLCENGINE_TTS_VOICE_HOME", "").strip()
+        presets = {k: dict(v) for k, v in VOLCENGINE_VOICE_PRESETS.items()}
+        if office_override:
+            presets["meilinvyou"]["voice"] = office_override
+        if home_override:
+            presets["chengshujiejie"]["voice"] = home_override
+        return presets
+    return TTS_VOICE_PRESETS
+
+
+def resolve_tts_preset(sender_id: str, requested_preset: str = "", provider: str = "") -> tuple[str, dict[str, str]]:
+    """Resolve a whitelisted TTS voice preset (query > env override > sender default)."""
+    prov = (provider or active_tts_provider()).strip().lower()
+    presets = get_tts_presets(prov)
+    sender_defaults = VOLCENGINE_SENDER_VOICE_PRESETS if prov == "volcengine" else DEFAULT_SENDER_VOICE_PRESETS
+    fallback = "chengshujiejie" if prov == "volcengine" else "xiaoxiao"
+
     key = (requested_preset or "").strip().lower()
-    if key in TTS_VOICE_PRESETS:
-        return key, TTS_VOICE_PRESETS[key]
+    if key in presets:
+        return key, presets[key]
     env_override = os.environ.get("QINGSHUANG_IM_TTS_VOICE", "").strip().lower()
-    default_key = DEFAULT_SENDER_VOICE_PRESETS.get(sender_id, "")
-    if not default_key and env_override in TTS_VOICE_PRESETS:
-        default_key = env_override
-    if default_key not in TTS_VOICE_PRESETS:
-        default_key = "xiaoxiao"
-    return default_key, TTS_VOICE_PRESETS[default_key]
+    if env_override in presets:
+        return env_override, presets[env_override]
+    default_key = sender_defaults.get(sender_id, "")
+    if default_key not in presets:
+        default_key = fallback
+    return default_key, presets[default_key]
+
+
+def is_volcengine_tts_configured() -> bool:
+    api_key = os.environ.get("VOLCENGINE_TTS_API_KEY", "").strip()
+    appid = os.environ.get("VOLCENGINE_TTS_APPID", "").strip()
+    token = os.environ.get("VOLCENGINE_TTS_TOKEN", "").strip()
+    return bool(api_key or (appid and token))
 
 
 def synthesize_tts_edge(text: str, voice: str, rate: str, pitch: str, out_mp3: Path) -> None:
@@ -150,6 +207,102 @@ def synthesize_tts_edge(text: str, voice: str, rate: str, pitch: str, out_mp3: P
         await comm.save(str(out_mp3))
 
     asyncio.run(asyncio.wait_for(_run(), timeout=30.0))
+
+
+def synthesize_tts_volcengine(text: str, preset: dict[str, str], out_mp3: Path) -> None:
+    """Synthesize text via Volcengine Doubao TTS (auto-routes v3 Seed-TTS 2.0 vs v1 HTTP)."""
+    appid = os.environ.get("VOLCENGINE_TTS_APPID", "").strip()
+    token = os.environ.get("VOLCENGINE_TTS_TOKEN", "").strip()
+    api_key = os.environ.get("VOLCENGINE_TTS_API_KEY", "").strip()
+    voice = preset.get("voice", "").strip()
+    if not voice:
+        raise ValueError("Missing Volcengine voice_type.")
+    use_v3 = preset.get("api") == "v3" or voice.startswith("saturn_") or bool(preset.get("resource_id", "").startswith("seed-tts-2.0"))
+
+    if use_v3:
+        resource_id = os.environ.get("VOLCENGINE_TTS_RESOURCE_ID", "").strip() or preset.get("resource_id", "seed-tts-2.0")
+        headers = {"Content-Type": "application/json", "X-Api-Resource-Id": resource_id}
+        if api_key:
+            headers["X-Api-Key"] = api_key
+        elif appid and token:
+            headers["X-Api-App-Id"] = appid
+            headers["X-Api-Access-Key"] = token
+        else:
+            raise RuntimeError("Volcengine TTS v3 credentials not configured.")
+        payload: dict[str, Any] = {
+            "user": {"uid": "qingshuang-im"},
+            "req_params": {
+                "text": text,
+                "speaker": voice,
+                "audio_params": {"format": "mp3", "sample_rate": 24000},
+            },
+        }
+        req = urllib.request.Request(
+            "https://openspeech.bytedance.com/api/v3/tts/unidirectional",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        audio_parts: list[bytes] = []
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            raw_lines = resp.read().decode("utf-8", errors="replace").splitlines()
+        for line in raw_lines:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            code = int(obj.get("code") or 0)
+            if code == 20000000:
+                break
+            if code != 0:
+                raise RuntimeError(f"Volcengine v3 TTS error code={code}")
+            chunk_b64 = obj.get("data")
+            if chunk_b64:
+                audio_parts.append(base64.b64decode(chunk_b64))
+        if not audio_parts:
+            raise RuntimeError("Volcengine v3 TTS returned no audio chunks.")
+        out_mp3.write_bytes(b"".join(audio_parts))
+        return
+
+    if not (appid and token):
+        raise RuntimeError("Volcengine TTS v1 requires VOLCENGINE_TTS_APPID and VOLCENGINE_TTS_TOKEN.")
+    cluster = os.environ.get("VOLCENGINE_TTS_CLUSTER", "").strip() or "volcano_tts"
+    audio_cfg: dict[str, Any] = {
+        "voice_type": voice,
+        "encoding": "mp3",
+        "speed_ratio": 1.0,
+        "volume_ratio": 1.0,
+        "pitch_ratio": 1.0,
+    }
+    if preset.get("emotion"):
+        audio_cfg["emotion"] = preset["emotion"]
+        try:
+            audio_cfg["emotion_scale"] = float(preset.get("emotion_scale") or "3.0")
+        except ValueError:
+            audio_cfg["emotion_scale"] = 3.0
+    payload = {
+        "app": {"appid": appid, "token": token, "cluster": cluster},
+        "user": {"uid": "qingshuang-im"},
+        "audio": audio_cfg,
+        "request": {
+            "reqid": str(uuid.uuid4()),
+            "text": text,
+            "text_type": "plain",
+            "operation": "query",
+            "with_frontend": 1,
+        },
+    }
+    req = urllib.request.Request(
+        "https://openspeech.bytedance.com/api/v1/tts",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer; {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
+        res_obj = json.loads(resp.read().decode("utf-8"))
+    if int(res_obj.get("code") or 0) != 3000 or not res_obj.get("data"):
+        raise RuntimeError(f"Volcengine v1 TTS error code={res_obj.get('code')}")
+    out_mp3.write_bytes(base64.b64decode(res_obj["data"]))
 
 
 def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None | str:
@@ -221,6 +374,7 @@ class RelayStore:
         self._tts_sem = threading.Semaphore(2)
         self._tts_rate_buckets: dict[str, list[float]] = {}
         self._tts_synthesizer = synthesize_tts_edge
+        self._tts_volcengine_synthesizer = synthesize_tts_volcengine
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -1048,18 +1202,23 @@ class RelayStore:
         spoken = clean_text_for_tts(str(row["content"] or ""))
         if not spoken:
             return False, HTTPStatus.BAD_REQUEST, {"error": "empty_tts_text", "message": "Message has no speakable text."}, ""
-        preset_key, preset = resolve_tts_preset(str(row["sender_id"] or ""), requested_preset)
+        provider = active_tts_provider()
+        if provider not in {"edge", "volcengine"}:
+            return False, HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "tts_provider_not_configured",
+                "message": "Configured TTS provider is not supported.",
+            }, ""
+        if provider == "volcengine" and not is_volcengine_tts_configured():
+            return False, HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "tts_provider_not_configured",
+                "message": "Volcengine TTS credentials are not configured in relay.env.",
+            }, ""
+        preset_key, preset = resolve_tts_preset(str(row["sender_id"] or ""), requested_preset, provider=provider)
         tts_dir = self.uploads_dir / room_id / "tts"
-        out_mp3 = tts_dir / f"{msg_id}_{preset_key}.mp3"
+        out_mp3 = tts_dir / f"{msg_id}_{provider}_{preset_key}_{TTS_CACHE_VERSION}.mp3"
         if out_mp3.is_file() and out_mp3.stat().st_size > 0:
             return True, HTTPStatus.OK, out_mp3, "audio/mpeg"
 
-        provider = os.environ.get("QINGSHUANG_IM_TTS_PROVIDER", "edge").strip().lower() or "edge"
-        if provider != "edge":
-            return False, HTTPStatus.SERVICE_UNAVAILABLE, {
-                "error": "tts_provider_not_configured",
-                "message": f"TTS provider '{provider}' is not configured yet.",
-            }, ""
         if not self.check_tts_rate_limit(rate_key):
             return False, HTTPStatus.TOO_MANY_REQUESTS, {
                 "error": "tts_rate_limited",
@@ -1076,13 +1235,16 @@ class RelayStore:
             tts_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="qsim_tts_") as td:
                 tmp_mp3 = Path(td) / "speech.mp3"
-                self._tts_synthesizer(
-                    spoken,
-                    preset["voice"],
-                    preset["rate"],
-                    preset["pitch"],
-                    tmp_mp3,
-                )
+                if provider == "volcengine":
+                    self._tts_volcengine_synthesizer(spoken, preset, tmp_mp3)
+                else:
+                    self._tts_synthesizer(
+                        spoken,
+                        preset["voice"],
+                        preset["rate"],
+                        preset["pitch"],
+                        tmp_mp3,
+                    )
                 if not tmp_mp3.is_file() or tmp_mp3.stat().st_size == 0:
                     return False, HTTPStatus.BAD_GATEWAY, {
                         "error": "tts_empty_output",
@@ -1091,9 +1253,10 @@ class RelayStore:
                 shutil.move(str(tmp_mp3), str(out_mp3))
             return True, HTTPStatus.OK, out_mp3, "audio/mpeg"
         except Exception as exc:
+            print(f"[tts] synthesis failed provider={provider} msg={msg_id}: {exc}", file=sys.stderr)
             return False, HTTPStatus.BAD_GATEWAY, {
                 "error": "tts_failed",
-                "message": f"TTS synthesis failed: {exc}",
+                "message": "TTS synthesis failed. Please retry shortly.",
             }, ""
         finally:
             self._tts_sem.release()
@@ -1831,7 +1994,12 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             ):
                 return
 
-    def _serve_ranged_file(self, fp: Path, mime: str) -> None:
+    def _serve_ranged_file(
+        self,
+        fp: Path,
+        mime: str,
+        cache_control: str = "private, max-age=2592000, immutable",
+    ) -> None:
         file_size = fp.stat().st_size
         parsed_range = parse_byte_range(self.headers.get("Range", ""), file_size)
         if parsed_range == "invalid":
@@ -1849,7 +2017,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-            self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("Content-Length", str(length))
             self.end_headers()
         else:
@@ -1858,7 +2026,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             self._send_common_security_headers()
             self.send_header("Content-Type", mime)
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+            self.send_header("Cache-Control", cache_control)
             self.send_header("Content-Length", str(length))
             self.end_headers()
         with fp.open("rb") as fh:
@@ -1970,12 +2138,21 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
 
         # /api/tts/voices
         if path == "/api/tts/voices":
+            provider = active_tts_provider()
+            presets = get_tts_presets(provider)
             voices = [
                 {"key": k, "label": v["label"], "voice": v["voice"]}
-                for k, v in TTS_VOICE_PRESETS.items()
+                for k, v in presets.items()
             ]
-            provider = os.environ.get("QINGSHUANG_IM_TTS_PROVIDER", "edge").strip().lower() or "edge"
-            self._send_json(HTTPStatus.OK, {"ok": True, "provider": provider, "voices": voices})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "provider": provider,
+                    "configured": True if provider == "edge" else is_volcengine_tts_configured(),
+                    "voices": voices,
+                },
+            )
             return
 
         # /api/rooms/<room_id>/audios/<aid>/play
@@ -2022,7 +2199,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             if not ok_tts:
                 self._send_json(status_code, {"ok": False, **payload})  # type: ignore[arg-type]
                 return
-            self._serve_ranged_file(payload, mime)  # type: ignore[arg-type]
+            self._serve_ranged_file(payload, mime, cache_control="private, max-age=3600")  # type: ignore[arg-type]
             return
 
         # /api/rooms/<room_id>/<action>
