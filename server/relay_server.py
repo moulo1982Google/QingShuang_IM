@@ -107,6 +107,14 @@ VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
         "context_text": "温柔软语、带着浅浅笑意与关心叮嘱的亲近女子，语气温润柔和、轻缓舒展，尾音微软，有真实自然的呼吸感，不要生硬端着，也不要播报腔。",
         "label": "魅力女友 · 2.0",
     },
+    "chengshujiejie_office": {
+        "voice": "saturn_zh_female_chengshujiejie_tob",
+        "resource_id": "seed-tts-2.0",
+        "api": "v3",
+        "speech_rate": "-6",
+        "context_text": "清朗温润、带着浅浅笑意与干练感的贴身书房搭档，吐字清晰自然、轻快从容，有真实呼吸感，不要播音腔，也不要过于慵懒黏腻。",
+        "label": "成熟姐姐 · 书房版",
+    },
     "chengshujiejie": {
         "voice": "saturn_zh_female_chengshujiejie_tob",
         "resource_id": "seed-tts-2.0",
@@ -118,12 +126,12 @@ VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
 }
 
 VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
-    "qingshuang-office": "meilinvyou",
+    "qingshuang-office": "chengshujiejie_office",
     "qingshuang-home": "chengshujiejie",
     "tushan-yue": "meilinvyou",
 }
 
-TTS_CACHE_VERSION = "v10"
+TTS_CACHE_VERSION = "v11"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
@@ -168,13 +176,13 @@ def get_tts_presets(provider: str = "") -> dict[str, dict[str, str]]:
         home_override = os.environ.get("VOLCENGINE_TTS_VOICE_HOME", "").strip()
         presets = {k: dict(v) for k, v in VOLCENGINE_VOICE_PRESETS.items()}
         if office_override:
-            presets["meilinvyou"]["voice"] = office_override
+            presets["chengshujiejie_office"]["voice"] = office_override
         if home_override:
             presets["chengshujiejie"]["voice"] = home_override
         office_style = os.environ.get("VOLCENGINE_TTS_STYLE_OFFICE", "").strip()
         home_style = os.environ.get("VOLCENGINE_TTS_STYLE_HOME", "").strip()
         if office_style:
-            presets["meilinvyou"]["context_text"] = office_style
+            presets["chengshujiejie_office"]["context_text"] = office_style
         if home_style:
             presets["chengshujiejie"]["context_text"] = home_style
         return presets
