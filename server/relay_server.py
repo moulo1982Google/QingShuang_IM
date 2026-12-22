@@ -103,7 +103,7 @@ VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
         "voice": "zh_female_meilinvyou_uranus_bigtts",
         "resource_id": "seed-tts-2.0",
         "api": "v3",
-        "speech_rate": "-5",
+        "speech_rate": "-8",
         "context_text": "温柔软语、带着浅浅笑意与关心叮嘱的亲近女子，语气温润柔和、轻缓舒展，尾音微软，有真实自然的呼吸感，不要生硬端着，也不要播报腔。",
         "label": "魅力女友 · 2.0",
     },
@@ -123,7 +123,7 @@ VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
     "tushan-yue": "meilinvyou",
 }
 
-TTS_CACHE_VERSION = "v9"
+TTS_CACHE_VERSION = "v10"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
