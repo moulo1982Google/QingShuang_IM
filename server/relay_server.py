@@ -100,17 +100,16 @@ DEFAULT_SENDER_VOICE_PRESETS: dict[str, str] = {
 
 VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
     "meilinvyou": {
-        "voice": "zh_female_meilinvyou_emo_v2_mars_bigtts",
-        "emotion": "neutral",
-        "emotion_scale": "3.0",
-        "api": "v1",
-        "label": "魅力女友 · 多情感平和",
+        "voice": "zh_female_meilinvyou_uranus_bigtts",
+        "resource_id": "seed-tts-2.0",
+        "api": "v3",
+        "label": "魅力女友 · 2.0",
     },
     "chengshujiejie": {
         "voice": "saturn_zh_female_chengshujiejie_tob",
         "resource_id": "seed-tts-2.0",
         "api": "v3",
-        "label": "成熟姐姐 · 2.0 通用",
+        "label": "成熟姐姐 · 2.0",
     },
 }
 
@@ -120,7 +119,7 @@ VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
     "tushan-yue": "meilinvyou",
 }
 
-TTS_CACHE_VERSION = "v2"
+TTS_CACHE_VERSION = "v3"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
@@ -219,6 +218,7 @@ def synthesize_tts_volcengine(text: str, preset: dict[str, str], out_mp3: Path) 
         raise ValueError("Missing Volcengine voice_type.")
     use_v3 = preset.get("api") == "v3" or voice.startswith("saturn_") or bool(preset.get("resource_id", "").startswith("seed-tts-2.0"))
 
+    # Also route uranus_bigtts / seed-tts-2.0 explicitly to v3
     if use_v3:
         resource_id = os.environ.get("VOLCENGINE_TTS_RESOURCE_ID", "").strip() or preset.get("resource_id", "seed-tts-2.0")
         headers = {"Content-Type": "application/json", "X-Api-Resource-Id": resource_id}

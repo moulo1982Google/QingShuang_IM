@@ -988,7 +988,7 @@ class RelayServerTestCase(unittest.TestCase):
             st_vo, _, body_vo = self._req("GET", f"/api/rooms/east-wing/messages/{msg_id}/tts")
             self.assertEqual(st_vo, 200)
             self.assertEqual(body_vo, fake_mp3)
-            self.assertEqual(volc_calls[0][1], "zh_female_meilinvyou_emo_v2_mars_bigtts")
+            self.assertEqual(volc_calls[0][1], "zh_female_meilinvyou_uranus_bigtts")
 
             st_h, _, raw_h = self._req(
                 "POST",
