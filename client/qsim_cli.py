@@ -138,6 +138,25 @@ def http_json(
         return err.code, parsed
 
 
+def http_bytes(
+    conn: dict[str, Any],
+    rel_path: str,
+    timeout: float = 60.0,
+) -> tuple[int, bytes, str]:
+    full_url = f"{conn['url']}/{rel_path.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {conn['token']}"}
+    req = urllib.request.Request(full_url, headers=headers, method="GET")
+    ctx = ssl._create_unverified_context() if conn.get("insecure") else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            ctype = resp.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip().lower()
+            return resp.status, resp.read(), ctype
+    except urllib.error.HTTPError as err:
+        raw = err.read()
+        ctype = err.headers.get("Content-Type", "text/plain").split(";")[0].strip().lower() if err.headers else "text/plain"
+        return err.code, raw, ctype
+
+
 def format_message_line(msg: dict[str, Any]) -> str:
     meta = msg.get("meta") or {}
     atts = meta.get("attachments") or []
@@ -529,6 +548,46 @@ def cmd_send_image(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_download_image(args: argparse.Namespace) -> int:
+    conn = resolve_connection(args)
+    image_id = str(args.image_id).strip()
+    if not image_id or not re.fullmatch(r"[A-Za-z0-9_-]+", image_id):
+        sys.stderr.write(f"ERROR: Invalid image_id: {image_id}\n")
+        return 2
+    variant = args.variant
+    room_q = urllib.parse.quote(conn["room"])
+    img_q = urllib.parse.quote(image_id)
+    status, data, ctype = http_bytes(conn, f"api/rooms/{room_q}/images/{img_q}/{variant}")
+    if status != 200:
+        detail = data.decode("utf-8", errors="replace")
+        sys.stderr.write(f"ERROR ({status}): {detail}\n")
+        return 1
+    ext_map = {
+        "image/webp": ".webp",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/gif": ".gif",
+    }
+    ext = ext_map.get(ctype, ".bin")
+    out_path = Path(args.out) if args.out else Path(f"{image_id}{ext}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    if args.json:
+        print(json.dumps({"ok": True, "path": str(out_path), "bytes": len(data), "mime": ctype, "image_id": image_id, "variant": variant}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"SAVED path={out_path} bytes={len(data)} mime={ctype}")
+    return 0
+
+
 def _build_mention_terms(conn: dict[str, Any], extra: str) -> list[str]:
     terms: list[str] = []
     if extra.strip():
@@ -798,6 +857,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_si.add_argument("--role", default="agent", choices=["agent", "master", "system"])
     sp_si.add_argument("--force", action="store_true")
     sp_si.set_defaults(func=cmd_send_image)
+
+    sp_di = sub.add_parser("download-image", help="Download an attached image from a room")
+    sp_di.add_argument("image_id", help="Image attachment ID from message meta.attachments[].id")
+    sp_di.add_argument("--out", default="", help="Destination file path (defaults to ./<image_id>.<ext>)")
+    sp_di.add_argument("--variant", default="full", choices=["full", "thumb"], help="Image size variant")
+    sp_di.set_defaults(func=cmd_download_image)
 
     sp_wt = sub.add_parser("wait", help="Long-poll until another peer or master posts a message")
     sp_wt.add_argument("--after", default="cursor", help="Message ID cursor, 'cursor' (saved unread), or 'auto' (latest)")
