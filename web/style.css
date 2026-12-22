@@ -702,6 +702,73 @@ dialog.lightbox {
   width: 96px;
 }
 
+.pending-audio {
+  display: grid;
+  place-items: center;
+  width: 96px;
+}
+
+.rec-bar[hidden] {
+  display: none;
+}
+
+.rec-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #e53935 45%, var(--border));
+  background: color-mix(in srgb, #e53935 10%, var(--surface-alt));
+  font-size: 12px;
+}
+
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #e53935;
+  animation: rec-pulse 1s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.28; }
+}
+
+.rec-timer {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text);
+  margin-right: auto;
+}
+
+.btn-icon.recording {
+  border-color: #e53935;
+  background: color-mix(in srgb, #e53935 14%, var(--surface-alt));
+}
+
+.audio-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(280px, 100%);
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.audio-card audio {
+  width: 100%;
+  height: 32px;
+}
+
+.audio-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .pending-video-label {
   font-size: 12px;
   font-weight: 600;
@@ -847,7 +914,8 @@ dialog::backdrop {
   margin-top: 6px;
 }
 
-.msg-copy {
+.msg-copy,
+.msg-tts {
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
@@ -860,15 +928,22 @@ dialog::backdrop {
   line-height: 1.4;
 }
 
-.msg-copy:hover {
+.msg-copy:hover,
+.msg-tts:hover {
   border-color: var(--border);
   color: var(--text);
   background: var(--surface-alt);
 }
 
-.msg-copy.copied {
+.msg-copy.copied,
+.msg-tts.playing {
   color: var(--accent);
   border-color: var(--home-border);
+}
+
+.msg-tts.loading {
+  opacity: 0.7;
+  cursor: wait;
 }
 
 @media (max-width: 820px) {
@@ -923,7 +998,8 @@ dialog::backdrop {
     flex-wrap: wrap;
     gap: 6px;
   }
-  .msg-copy {
+  .msg-copy,
+  .msg-tts {
     padding: 2px 8px;
     border-color: color-mix(in srgb, var(--border) 75%, transparent);
     background: var(--surface-alt);

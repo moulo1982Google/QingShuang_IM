@@ -10,6 +10,8 @@
   const MAX_PENDING_IMAGES = 6;
   const MAX_VIDEO_BYTES = 32 * 1024 * 1024;
   const MAX_VIDEO_SECONDS = 11.5;
+  const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
+  const MAX_AUDIO_SECONDS = 60;
   const FULL_MAX_EDGE = 1280;
   const THUMB_MAX_EDGE = 320;
   const state = {
@@ -28,6 +30,15 @@
     unreadMentions: 0,
     pendingImages: [],
     pendingVideo: null,
+    pendingAudio: null,
+    recorder: null,
+    recStream: null,
+    recChunks: [],
+    recStartedAt: 0,
+    recTimerId: 0,
+    recCancel: false,
+    ttsAudio: null,
+    ttsBtn: null,
     sending: false,
     draftClientMsgId: "",
   };
@@ -57,6 +68,12 @@
     cameraInput: document.getElementById("camera-input"),
     btnVideo: document.getElementById("btn-video"),
     videoInput: document.getElementById("video-input"),
+    btnAudio: document.getElementById("btn-audio"),
+    audioInput: document.getElementById("audio-input"),
+    recBar: document.getElementById("rec-bar"),
+    recTimer: document.getElementById("rec-timer"),
+    btnRecStop: document.getElementById("btn-rec-stop"),
+    btnRecCancel: document.getElementById("btn-rec-cancel"),
     msgInput: document.getElementById("msg-input"),
     btnSend: document.getElementById("btn-send"),
     lightbox: document.getElementById("lightbox"),
@@ -157,6 +174,10 @@
     state.lastId = 0;
     state.pendingImages = [];
     state.pendingVideo = null;
+    state.pendingAudio = null;
+    state.draftClientMsgId = "";
+    stopTtsPlayback();
+    cancelRecording();
     renderPendingImages();
     clearUnread();
     els.timeline.replaceChildren();
@@ -433,6 +454,15 @@
           }, 1400);
         });
         meta.appendChild(copyBtn);
+
+        const ttsBtn = document.createElement("button");
+        ttsBtn.type = "button";
+        ttsBtn.className = "msg-tts";
+        ttsBtn.textContent = "🔊";
+        ttsBtn.title = "用她本人的声线朗读";
+        ttsBtn.setAttribute("aria-label", "朗读消息");
+        ttsBtn.addEventListener("click", () => toggleTtsPlayback(msg, ttsBtn));
+        meta.appendChild(ttsBtn);
       }
 
       const bubble = document.createElement("div");
@@ -444,7 +474,8 @@
       }
       const attachments = Array.isArray(msg.meta && msg.meta.attachments) ? msg.meta.attachments : [];
       const videos = Array.isArray(msg.meta && msg.meta.videos) ? msg.meta.videos : [];
-      if (attachments.length > 0 || videos.length > 0) {
+      const audios = Array.isArray(msg.meta && msg.meta.audios) ? msg.meta.audios : [];
+      if (attachments.length > 0 || videos.length > 0 || audios.length > 0) {
         const gallery = document.createElement("div");
         gallery.className = msg.content ? "msg-gallery has-text" : "msg-gallery";
         for (const att of attachments) {
@@ -485,6 +516,19 @@
           btn.append(play, metaPill);
           btn.addEventListener("click", () => openVideoLightbox(vid));
           gallery.appendChild(btn);
+        }
+        for (const aud of audios) {
+          const wrap = document.createElement("div");
+          wrap.className = "audio-card";
+          const player = document.createElement("audio");
+          player.controls = true;
+          player.preload = "metadata";
+          player.src = aud.play_url;
+          const info = document.createElement("span");
+          info.className = "audio-meta";
+          info.textContent = `🎤 ${aud.duration_sec || 0}s · ${formatBytes(aud.audio_bytes || 0)}`;
+          wrap.append(player, info);
+          gallery.appendChild(wrap);
         }
         bubble.appendChild(gallery);
       }
@@ -678,11 +722,34 @@
   function renderPendingImages() {
     if (!els.pendingImages) return;
     els.pendingImages.replaceChildren();
-    if (state.pendingImages.length === 0 && !state.pendingVideo) {
+    if (state.pendingImages.length === 0 && !state.pendingVideo && !state.pendingAudio) {
       els.pendingImages.hidden = true;
       return;
     }
     els.pendingImages.hidden = false;
+    if (state.pendingAudio) {
+      const a = state.pendingAudio;
+      const card = document.createElement("div");
+      card.className = "pending-item pending-audio";
+      const label = document.createElement("div");
+      label.className = "pending-video-label";
+      label.textContent = a.duration > 0 ? `🎤 ${a.duration.toFixed(1)}s` : "🎤 语音";
+      const size = document.createElement("span");
+      size.className = "pending-size";
+      size.textContent = formatBytes(a.file.size);
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "pending-remove";
+      rm.textContent = "×";
+      rm.title = "移除此语音";
+      rm.setAttribute("aria-label", "移除语音");
+      rm.addEventListener("click", () => {
+        state.pendingAudio = null;
+        renderPendingImages();
+      });
+      card.append(label, size, rm);
+      els.pendingImages.appendChild(card);
+    }
     if (state.pendingVideo) {
       const v = state.pendingVideo;
       const card = document.createElement("div");
@@ -785,6 +852,187 @@
     renderPendingImages();
   }
 
+  function stopTtsPlayback() {
+    if (state.ttsAudio) {
+      try {
+        state.ttsAudio.pause();
+        state.ttsAudio.src = "";
+      } catch {
+        // Ignore teardown errors.
+      }
+      state.ttsAudio = null;
+    }
+    if (state.ttsBtn) {
+      state.ttsBtn.textContent = "🔊";
+      state.ttsBtn.classList.remove("playing", "loading");
+      state.ttsBtn.disabled = false;
+      state.ttsBtn = null;
+    }
+  }
+
+  function toggleTtsPlayback(msg, btn) {
+    if (state.ttsBtn === btn) {
+      stopTtsPlayback();
+      return;
+    }
+    stopTtsPlayback();
+    const audio = new Audio();
+    audio.preload = "auto";
+    state.ttsAudio = audio;
+    state.ttsBtn = btn;
+    btn.textContent = "⏳";
+    btn.classList.add("loading");
+    btn.disabled = true;
+
+    const resetBtn = () => {
+      if (state.ttsBtn === btn) stopTtsPlayback();
+    };
+    audio.addEventListener("canplay", () => {
+      if (state.ttsBtn !== btn) return;
+      btn.textContent = "⏹";
+      btn.classList.remove("loading");
+      btn.classList.add("playing");
+      btn.disabled = false;
+    });
+    audio.addEventListener("ended", resetBtn);
+    audio.addEventListener("error", () => {
+      const wasActive = state.ttsBtn === btn;
+      resetBtn();
+      if (wasActive) window.alert("语音合成失败或暂不可用，请稍后重试。");
+    });
+    audio.src = `./api/rooms/${encodeURIComponent(state.roomId)}/messages/${msg.id}/tts`;
+    audio.play().catch(() => {
+      if (state.ttsBtn === btn) {
+        btn.textContent = "⏹";
+        btn.classList.remove("loading");
+        btn.classList.add("playing");
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function formatSecClock(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function releaseRecStream() {
+    if (state.recTimerId) {
+      window.clearInterval(state.recTimerId);
+      state.recTimerId = 0;
+    }
+    if (state.recStream) {
+      for (const t of state.recStream.getTracks()) {
+        try {
+          t.stop();
+        } catch {
+          // Ignore stop errors.
+        }
+      }
+      state.recStream = null;
+    }
+    state.recorder = null;
+    if (els.recBar) els.recBar.hidden = true;
+    if (els.btnAudio) els.btnAudio.classList.remove("recording");
+  }
+
+  function cancelRecording() {
+    if (!state.recorder) {
+      releaseRecStream();
+      return;
+    }
+    state.recCancel = true;
+    try {
+      state.recorder.stop();
+    } catch {
+      releaseRecStream();
+    }
+  }
+
+  function finishRecording() {
+    if (!state.recorder) return;
+    state.recCancel = false;
+    try {
+      state.recorder.stop();
+    } catch {
+      releaseRecStream();
+    }
+  }
+
+  async function queueAudioFile(file, knownDuration = 0) {
+    if (!file) return;
+    if (file.size > MAX_AUDIO_BYTES) {
+      window.alert("语音超过 8 MB，请录短一点（60 秒以内）。");
+      return;
+    }
+    state.pendingAudio = { file, duration: knownDuration };
+    renderPendingImages();
+  }
+
+  async function startOrStopRecording() {
+    if (state.recorder) {
+      finishRecording();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      if (els.audioInput) els.audioInput.click();
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      if (els.audioInput) els.audioInput.click();
+      return;
+    }
+    const candidates = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
+    let mimeType = "";
+    for (const c of candidates) {
+      if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(c)) {
+        mimeType = c;
+        break;
+      }
+    }
+    let rec;
+    try {
+      rec = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch {
+      for (const t of stream.getTracks()) t.stop();
+      if (els.audioInput) els.audioInput.click();
+      return;
+    }
+    state.recStream = stream;
+    state.recorder = rec;
+    state.recChunks = [];
+    state.recCancel = false;
+    state.recStartedAt = Date.now();
+    if (els.recBar) els.recBar.hidden = false;
+    if (els.recTimer) els.recTimer.textContent = "录音中 0:00 / 1:00";
+    if (els.btnAudio) els.btnAudio.classList.add("recording");
+
+    rec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) state.recChunks.push(ev.data);
+    };
+    rec.onstop = () => {
+      const elapsed = Math.min(MAX_AUDIO_SECONDS, (Date.now() - state.recStartedAt) / 1000);
+      const wasCanceled = state.recCancel;
+      const chunks = state.recChunks;
+      const finalMime = rec.mimeType || mimeType || "audio/webm";
+      releaseRecStream();
+      if (wasCanceled || chunks.length === 0) return;
+      const ext = finalMime.includes("mp4") ? "m4a" : finalMime.includes("ogg") ? "ogg" : "webm";
+      const blob = new Blob(chunks, { type: finalMime });
+      const file = new File([blob], `voice.${ext}`, { type: finalMime });
+      queueAudioFile(file, elapsed);
+    };
+    rec.start(250);
+    state.recTimerId = window.setInterval(() => {
+      const elapsed = (Date.now() - state.recStartedAt) / 1000;
+      if (els.recTimer) els.recTimer.textContent = `录音中 ${formatSecClock(elapsed)} / 1:00`;
+      if (elapsed >= MAX_AUDIO_SECONDS) finishRecording();
+    }, 250);
+  }
+
   function openLightbox(att) {
     if (!els.lightbox) return;
     if (els.lightboxVideo) {
@@ -865,6 +1113,22 @@
       els.videoInput.value = "";
     });
   }
+  if (els.btnAudio) {
+    els.btnAudio.addEventListener("click", () => startOrStopRecording());
+  }
+  if (els.audioInput) {
+    els.audioInput.addEventListener("change", () => {
+      const f = els.audioInput.files && els.audioInput.files[0];
+      if (f) queueAudioFile(f);
+      els.audioInput.value = "";
+    });
+  }
+  if (els.btnRecStop) {
+    els.btnRecStop.addEventListener("click", () => finishRecording());
+  }
+  if (els.btnRecCancel) {
+    els.btnRecCancel.addEventListener("click", () => cancelRecording());
+  }
 
   els.composer.addEventListener("paste", (ev) => {
     const items = ev.clipboardData && ev.clipboardData.items;
@@ -898,7 +1162,8 @@
     const content = els.msgInput.value.trim();
     const pending = [...state.pendingImages];
     const pendingVideo = state.pendingVideo;
-    if (!content && pending.length === 0 && !pendingVideo) return;
+    const pendingAudio = state.pendingAudio;
+    if (!content && pending.length === 0 && !pendingVideo && !pendingAudio) return;
     const [sender_id, sender_name, role] = els.senderSelect.value.split("|");
     const clientMsgId = nextClientMsgId();
     state.sending = true;
@@ -907,6 +1172,7 @@
     try {
       const uploadedIds = [];
       const uploadedVideoIds = [];
+      const uploadedAudioIds = [];
       for (let i = 0; i < pending.length; i += 1) {
         els.btnSend.textContent = `传图 ${i + 1}/${pending.length}`;
         const item = pending[i];
@@ -939,6 +1205,24 @@
         }
         uploadedVideoIds.push(vd.video.id);
       }
+      if (pendingAudio) {
+        els.btnSend.textContent = "传语音…";
+        const ar = await fetch(`./api/rooms/${encodeURIComponent(state.roomId)}/audios`, {
+          method: "POST",
+          headers: { "Content-Type": pendingAudio.file.type || "application/octet-stream" },
+          body: pendingAudio.file,
+        });
+        const ad = await ar.json().catch(() => ({}));
+        if (ar.status === 401) {
+          openLoginModal("登录状态已失效，请重新输入访问口令。");
+          return;
+        }
+        if (!ar.ok || !ad.audio) {
+          window.alert(ad.message || "语音上传或转码失败，请重试。");
+          return;
+        }
+        uploadedAudioIds.push(ad.audio.id);
+      }
       els.btnSend.textContent = "发送中…";
       const res = await apiPost(`./api/rooms/${encodeURIComponent(state.roomId)}/messages`, {
         sender_id,
@@ -947,6 +1231,7 @@
         content,
         attachments: uploadedIds,
         videos: uploadedVideoIds,
+        audios: uploadedAudioIds,
         client_msg_id: clientMsgId,
       });
       if (res.ok) {
@@ -955,6 +1240,7 @@
         closeMentionMenu();
         state.pendingImages = [];
         state.pendingVideo = null;
+        state.pendingAudio = null;
         renderPendingImages();
       }
     } finally {

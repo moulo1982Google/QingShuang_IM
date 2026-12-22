@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -43,15 +44,112 @@ ROOM_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
 SENDER_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
 IMAGE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 VIDEO_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+AUDIO_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 VALID_ROLES = {"agent", "master", "system"}
 DEFAULT_IMAGE_MAX_BYTES = 6 * 1024 * 1024
 DEFAULT_VIDEO_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_VIDEO_MAX_SECONDS = 10.0
+DEFAULT_AUDIO_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_AUDIO_MAX_SECONDS = 60.0
 DEFAULT_UPLOAD_QUOTA_MB = 4096
 MAX_IMAGES_PER_MESSAGE = 6
 MAX_VIDEOS_PER_MESSAGE = 1
+MAX_AUDIOS_PER_MESSAGE = 1
 MAX_JSON_BODY = 65536
 MAX_JSON_IMAGE_BODY = 14 * 1024 * 1024
+TTS_MAX_CHARS = 500
+TTS_RATE_LIMIT_MAX = 12
+TTS_RATE_WINDOW_SECONDS = 60.0
+
+TTS_VOICE_PRESETS: dict[str, dict[str, str]] = {
+    "xiaoxiao": {
+        "voice": "zh-CN-XiaoxiaoNeural",
+        "rate": "-4%",
+        "pitch": "-1Hz",
+        "label": "晓晓 · 温润女声",
+    },
+    "xiaoyi": {
+        "voice": "zh-CN-XiaoyiNeural",
+        "rate": "+0%",
+        "pitch": "+0Hz",
+        "label": "晓伊 · 清冽女声",
+    },
+    "xiaobei": {
+        "voice": "zh-CN-liaoning-XiaobeiNeural",
+        "rate": "-2%",
+        "pitch": "+0Hz",
+        "label": "晓北 · 爽利自然",
+    },
+    "yunxi": {
+        "voice": "zh-CN-YunxiNeural",
+        "rate": "+0%",
+        "pitch": "+0Hz",
+        "label": "云希 · 清朗男声",
+    },
+}
+
+DEFAULT_SENDER_VOICE_PRESETS: dict[str, str] = {
+    "qingshuang-office": "xiaoyi",
+    "qingshuang-home": "xiaoxiao",
+    "tushan-yue": "xiaoyi",
+    "master": "yunxi",
+}
+
+_TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
+_TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+_TTS_URL_RE = re.compile(r"https?://\S+")
+_TTS_MEDIA_TAG_RE = re.compile(r"\[(?:图片|视频|语音)\s*x\d+\]")
+_TTS_MD_DECOR_RE = re.compile(r"[`*_~#>]+")
+_TTS_WS_RE = re.compile(r"\s+")
+
+
+def clean_text_for_tts(text: str, max_chars: int = TTS_MAX_CHARS) -> str:
+    """Strip markdown/code/URLs so TTS speaks clean prose within max_chars."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    s = _TTS_CODE_FENCE_RE.sub("，", s)
+    s = _TTS_MD_LINK_RE.sub(r"\1", s)
+    s = _TTS_URL_RE.sub("", s)
+    s = _TTS_MEDIA_TAG_RE.sub("", s)
+    s = _TTS_MD_DECOR_RE.sub("", s)
+    s = _TTS_WS_RE.sub(" ", s).strip(" ,，；;。.")
+    if not s:
+        return ""
+    if len(s) > max_chars:
+        cut = s[:max_chars]
+        for sep in ("。", "！", "？", "；", "，", " "):
+            idx = cut.rfind(sep)
+            if idx >= max_chars // 2:
+                cut = cut[: idx + (0 if sep == " " else 1)]
+                break
+        s = cut.strip()
+    return s
+
+
+def resolve_tts_preset(sender_id: str, requested_preset: str = "") -> tuple[str, dict[str, str]]:
+    """Resolve a whitelisted TTS voice preset for a sender."""
+    key = (requested_preset or "").strip().lower()
+    if key in TTS_VOICE_PRESETS:
+        return key, TTS_VOICE_PRESETS[key]
+    env_override = os.environ.get("QINGSHUANG_IM_TTS_VOICE", "").strip().lower()
+    default_key = DEFAULT_SENDER_VOICE_PRESETS.get(sender_id, "")
+    if not default_key and env_override in TTS_VOICE_PRESETS:
+        default_key = env_override
+    if default_key not in TTS_VOICE_PRESETS:
+        default_key = "xiaoxiao"
+    return default_key, TTS_VOICE_PRESETS[default_key]
+
+
+def synthesize_tts_edge(text: str, voice: str, rate: str, pitch: str, out_mp3: Path) -> None:
+    """Synthesize text to an MP3 file using edge-tts (zero API key)."""
+    import edge_tts  # type: ignore[import-not-found]
+
+    async def _run() -> None:
+        comm = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+        await comm.save(str(out_mp3))
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=30.0))
 
 
 def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None | str:
@@ -120,6 +218,9 @@ class RelayStore:
         self._seq = 0
         self._recent_client_msgs: dict[tuple[str, str, str], tuple[float, int]] = {}
         self._transcode_sem = threading.Semaphore(1)
+        self._tts_sem = threading.Semaphore(2)
+        self._tts_rate_buckets: dict[str, list[float]] = {}
+        self._tts_synthesizer = synthesize_tts_edge
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -189,6 +290,16 @@ class RelayStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_videos_room_created
                     ON videos(room_id, created_at);
+                CREATE TABLE IF NOT EXISTS audios (
+                    id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    audio_bytes INTEGER NOT NULL,
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audios_room_created
+                    ON audios(room_id, created_at);
                 """
             )
             self._ensure_room_locked(DEFAULT_ROOM_ID, DEFAULT_ROOM_TITLE)
@@ -422,6 +533,17 @@ class RelayStore:
             "play_url": f"./api/rooms/{row['room_id']}/videos/{vid}/play",
         }
 
+    def _audio_to_attachment(self, row: sqlite3.Row) -> dict[str, Any]:
+        aid = row["id"]
+        return {
+            "id": aid,
+            "kind": "audio",
+            "mime": row["mime"],
+            "audio_bytes": int(row["audio_bytes"]),
+            "duration_sec": round(float(row["duration_sec"]), 1),
+            "play_url": f"./api/rooms/{row['room_id']}/audios/{aid}/play",
+        }
+
     def _enforce_upload_quota_locked(self) -> None:
         img_rows = self._conn.execute(
             "SELECT 'img' AS kind, id, room_id, full_ext AS e1, thumb_ext AS e2, full_bytes AS b1, thumb_bytes AS b2, created_at FROM images"
@@ -429,7 +551,10 @@ class RelayStore:
         vid_rows = self._conn.execute(
             "SELECT 'vid' AS kind, id, room_id, 'mp4' AS e1, 'jpg' AS e2, video_bytes AS b1, poster_bytes AS b2, created_at FROM videos"
         ).fetchall()
-        rows = sorted(list(img_rows) + list(vid_rows), key=lambda r: (r["created_at"], r["id"]))
+        aud_rows = self._conn.execute(
+            "SELECT 'aud' AS kind, id, room_id, 'm4a' AS e1, '' AS e2, audio_bytes AS b1, 0 AS b2, created_at FROM audios"
+        ).fetchall()
+        rows = sorted(list(img_rows) + list(vid_rows) + list(aud_rows), key=lambda r: (r["created_at"], r["id"]))
         total = sum(int(r["b1"]) + int(r["b2"]) for r in rows)
         if total <= self.upload_quota_bytes:
             return
@@ -437,11 +562,15 @@ class RelayStore:
             if total <= self.upload_quota_bytes:
                 break
             room_dir = self.uploads_dir / r["room_id"]
-            names = (
-                (f"{r['id']}_full.{r['e1']}", f"{r['id']}_thumb.{r['e2']}")
-                if r["kind"] == "img"
-                else (f"{r['id']}.mp4", f"{r['id']}_poster.jpg")
-            )
+            if r["kind"] == "img":
+                names: tuple[str, ...] = (f"{r['id']}_full.{r['e1']}", f"{r['id']}_thumb.{r['e2']}")
+                table = "images"
+            elif r["kind"] == "vid":
+                names = (f"{r['id']}.mp4", f"{r['id']}_poster.jpg")
+                table = "videos"
+            else:
+                names = (f"{r['id']}.m4a",)
+                table = "audios"
             for name in names:
                 fp = room_dir / name
                 try:
@@ -449,7 +578,6 @@ class RelayStore:
                         fp.unlink()
                 except OSError:
                     pass
-            table = "images" if r["kind"] == "img" else "videos"
             self._conn.execute(f"DELETE FROM {table} WHERE id = ?", (r["id"],))
             total -= int(r["b1"]) + int(r["b2"])
 
@@ -736,6 +864,240 @@ class RelayStore:
         fp = self.uploads_dir / room_id / f"{vid}.mp4"
         return (fp, row["mime"]) if fp.is_file() else None
 
+    def save_audio(self, room_id: str, raw_bytes: bytes) -> tuple[bool, HTTPStatus, dict[str, Any]]:
+        if not raw_bytes or len(raw_bytes) > DEFAULT_AUDIO_MAX_BYTES:
+            return False, HTTPStatus.BAD_REQUEST, {
+                "error": "invalid_audio_size",
+                "message": "Audio must be between 1 B and 8 MB.",
+            }
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            return False, HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "audio_unavailable",
+                "message": "Server ffmpeg/ffprobe is not installed.",
+            }
+        if not self._transcode_sem.acquire(timeout=15.0):
+            return False, HTTPStatus.TOO_MANY_REQUESTS, {
+                "error": "transcoder_busy",
+                "message": "Another media file is being processed. Please retry shortly.",
+            }
+        aid = secrets.token_hex(16)
+        room_dir = self.uploads_dir / room_id
+        room_dir.mkdir(parents=True, exist_ok=True)
+        out_m4a = room_dir / f"{aid}.m4a"
+        try:
+            with tempfile.TemporaryDirectory(prefix="qsim_aud_") as td:
+                in_path = Path(td) / "input.bin"
+                tmp_m4a = Path(td) / "out.m4a"
+                in_path.write_bytes(raw_bytes)
+
+                probe = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-protocol_whitelist", "file",
+                        "-v", "error",
+                        "-select_streams", "a:0",
+                        "-show_entries", "stream=codec_type",
+                        "-of", "csv=p=0",
+                        str(in_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if probe.returncode != 0 or "audio" not in (probe.stdout or ""):
+                    return False, HTTPStatus.BAD_REQUEST, {
+                        "error": "unsupported_audio",
+                        "message": "Uploaded file does not contain a readable audio stream.",
+                    }
+
+                enc = subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-nostdin",
+                        "-protocol_whitelist", "file",
+                        "-y",
+                        "-i", str(in_path),
+                        "-t", str(int(DEFAULT_AUDIO_MAX_SECONDS)),
+                        "-vn",
+                        "-c:a", "aac",
+                        "-b:a", "64k",
+                        "-ac", "1",
+                        "-ar", "24000",
+                        "-movflags", "+faststart",
+                        "-threads", "1",
+                        str(tmp_m4a),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                    check=False,
+                )
+                if enc.returncode != 0 or not tmp_m4a.is_file() or tmp_m4a.stat().st_size == 0:
+                    return False, HTTPStatus.BAD_REQUEST, {
+                        "error": "transcode_failed",
+                        "message": "Failed to compress audio.",
+                    }
+
+                meta_probe = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-protocol_whitelist", "file",
+                        "-v", "error",
+                        "-select_streams", "a:0",
+                        "-show_entries", "format=duration",
+                        "-of", "json",
+                        str(tmp_m4a),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                duration = 0.0
+                if meta_probe.returncode == 0 and meta_probe.stdout:
+                    try:
+                        parsed = json.loads(meta_probe.stdout)
+                        duration = float((parsed.get("format") or {}).get("duration") or 0.0)
+                    except Exception:
+                        pass
+                shutil.move(str(tmp_m4a), str(out_m4a))
+                audio_bytes = out_m4a.stat().st_size
+        except subprocess.TimeoutExpired:
+            try:
+                if out_m4a.is_file():
+                    out_m4a.unlink()
+            except OSError:
+                pass
+            return False, HTTPStatus.REQUEST_TIMEOUT, {"error": "transcode_timeout", "message": "Audio compression timed out."}
+        except OSError as exc:
+            try:
+                if out_m4a.is_file():
+                    out_m4a.unlink()
+            except OSError:
+                pass
+            return False, HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "disk_write_failed", "message": str(exc)}
+        finally:
+            self._transcode_sem.release()
+
+        now_iso = utc_now_iso()
+        with self._lock:
+            self._ensure_room_locked(room_id)
+            self._conn.execute(
+                """
+                INSERT INTO audios(id, room_id, mime, audio_bytes, duration_sec, created_at)
+                VALUES (?, ?, 'audio/mp4', ?, ?, ?)
+                """,
+                (aid, room_id, audio_bytes, duration, now_iso),
+            )
+            self._enforce_upload_quota_locked()
+            row = self._conn.execute(
+                "SELECT id, room_id, mime, audio_bytes, duration_sec FROM audios WHERE id = ?",
+                (aid,),
+            ).fetchone()
+            self._conn.commit()
+        if row is None:
+            return False, HTTPStatus.INSUFFICIENT_STORAGE, {"error": "quota_evicted", "message": "Audio exceeded storage quota."}
+        return True, HTTPStatus.CREATED, {"audio": self._audio_to_attachment(row)}
+
+    def get_audio_file(self, room_id: str, aid: str) -> tuple[Path, str] | None:
+        if not AUDIO_ID_RE.match(aid):
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, room_id, mime FROM audios WHERE id = ? AND room_id = ?",
+                (aid, room_id),
+            ).fetchone()
+        if row is None:
+            return None
+        fp = self.uploads_dir / room_id / f"{aid}.m4a"
+        return (fp, row["mime"]) if fp.is_file() else None
+
+    def check_tts_rate_limit(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - TTS_RATE_WINDOW_SECONDS
+        with self._lock:
+            if len(self._tts_rate_buckets) > 256:
+                stale = [k for k, ts_list in self._tts_rate_buckets.items() if not ts_list or ts_list[-1] < cutoff]
+                for k in stale:
+                    self._tts_rate_buckets.pop(k, None)
+            bucket = [t for t in self._tts_rate_buckets.get(key, []) if t >= cutoff]
+            if len(bucket) >= TTS_RATE_LIMIT_MAX:
+                self._tts_rate_buckets[key] = bucket
+                return False
+            bucket.append(now)
+            self._tts_rate_buckets[key] = bucket
+            return True
+
+    def get_or_create_message_tts(
+        self,
+        room_id: str,
+        msg_id: int,
+        requested_preset: str = "",
+        rate_key: str = "default",
+    ) -> tuple[bool, HTTPStatus, Path | dict[str, Any], str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, sender_id, content FROM messages WHERE id = ? AND room_id = ?",
+                (msg_id, room_id),
+            ).fetchone()
+        if row is None:
+            return False, HTTPStatus.NOT_FOUND, {"error": "message_not_found", "message": "Message not found."}, ""
+        spoken = clean_text_for_tts(str(row["content"] or ""))
+        if not spoken:
+            return False, HTTPStatus.BAD_REQUEST, {"error": "empty_tts_text", "message": "Message has no speakable text."}, ""
+        preset_key, preset = resolve_tts_preset(str(row["sender_id"] or ""), requested_preset)
+        tts_dir = self.uploads_dir / room_id / "tts"
+        out_mp3 = tts_dir / f"{msg_id}_{preset_key}.mp3"
+        if out_mp3.is_file() and out_mp3.stat().st_size > 0:
+            return True, HTTPStatus.OK, out_mp3, "audio/mpeg"
+
+        provider = os.environ.get("QINGSHUANG_IM_TTS_PROVIDER", "edge").strip().lower() or "edge"
+        if provider != "edge":
+            return False, HTTPStatus.SERVICE_UNAVAILABLE, {
+                "error": "tts_provider_not_configured",
+                "message": f"TTS provider '{provider}' is not configured yet.",
+            }, ""
+        if not self.check_tts_rate_limit(rate_key):
+            return False, HTTPStatus.TOO_MANY_REQUESTS, {
+                "error": "tts_rate_limited",
+                "message": "Too many TTS requests. Please wait a minute.",
+            }, ""
+        if not self._tts_sem.acquire(timeout=15.0):
+            return False, HTTPStatus.TOO_MANY_REQUESTS, {
+                "error": "tts_busy",
+                "message": "TTS synthesizer is busy. Please retry shortly.",
+            }, ""
+        try:
+            if out_mp3.is_file() and out_mp3.stat().st_size > 0:
+                return True, HTTPStatus.OK, out_mp3, "audio/mpeg"
+            tts_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="qsim_tts_") as td:
+                tmp_mp3 = Path(td) / "speech.mp3"
+                self._tts_synthesizer(
+                    spoken,
+                    preset["voice"],
+                    preset["rate"],
+                    preset["pitch"],
+                    tmp_mp3,
+                )
+                if not tmp_mp3.is_file() or tmp_mp3.stat().st_size == 0:
+                    return False, HTTPStatus.BAD_GATEWAY, {
+                        "error": "tts_empty_output",
+                        "message": "TTS backend returned empty audio.",
+                    }, ""
+                shutil.move(str(tmp_mp3), str(out_mp3))
+            return True, HTTPStatus.OK, out_mp3, "audio/mpeg"
+        except Exception as exc:
+            return False, HTTPStatus.BAD_GATEWAY, {
+                "error": "tts_failed",
+                "message": f"TTS synthesis failed: {exc}",
+            }, ""
+        finally:
+            self._tts_sem.release()
+
     def post_message(
         self,
         room_id: str,
@@ -747,16 +1109,20 @@ class RelayStore:
         force: bool = False,
         attachment_ids: list[str] | None = None,
         video_ids: list[str] | None = None,
+        audio_ids: list[str] | None = None,
         client_msg_id: str = "",
     ) -> tuple[bool, dict[str, Any]]:
         content_clean = content.strip()
         clean_att_ids = [str(a).strip() for a in (attachment_ids or []) if str(a).strip()]
         clean_vid_ids = [str(v).strip() for v in (video_ids or []) if str(v).strip()]
+        clean_aud_ids = [str(a).strip() for a in (audio_ids or []) if str(a).strip()]
         if len(clean_att_ids) > MAX_IMAGES_PER_MESSAGE:
             return False, {"error": "too_many_images", "message": f"At most {MAX_IMAGES_PER_MESSAGE} images per message."}
         if len(clean_vid_ids) > MAX_VIDEOS_PER_MESSAGE:
             return False, {"error": "too_many_videos", "message": f"At most {MAX_VIDEOS_PER_MESSAGE} video per message."}
-        if not content_clean and not clean_att_ids and not clean_vid_ids:
+        if len(clean_aud_ids) > MAX_AUDIOS_PER_MESSAGE:
+            return False, {"error": "too_many_audios", "message": f"At most {MAX_AUDIOS_PER_MESSAGE} audio per message."}
+        if not content_clean and not clean_att_ids and not clean_vid_ids and not clean_aud_ids:
             return False, {"error": "empty_content", "message": "Message content cannot be empty."}
         if len(content_clean) > MAX_CONTENT_LEN:
             return False, {
@@ -829,11 +1195,25 @@ class RelayStore:
                     return False, {"error": "video_not_found", "message": f"Video not found in room: {vid}"}
                 verified_videos.append(self._video_to_attachment(vid_row))
 
+            verified_audios: list[dict[str, Any]] = []
+            for aid in clean_aud_ids:
+                if not AUDIO_ID_RE.match(aid):
+                    return False, {"error": "invalid_audio_id", "message": f"Invalid audio ID: {aid}"}
+                aud_row = self._conn.execute(
+                    "SELECT id, room_id, mime, audio_bytes, duration_sec FROM audios WHERE id = ? AND room_id = ?",
+                    (aid, room_id),
+                ).fetchone()
+                if aud_row is None:
+                    return False, {"error": "audio_not_found", "message": f"Audio not found in room: {aid}"}
+                verified_audios.append(self._audio_to_attachment(aud_row))
+
             merged_meta = dict(meta or {})
             if verified_attachments:
                 merged_meta["attachments"] = verified_attachments
             if verified_videos:
                 merged_meta["videos"] = verified_videos
+            if verified_audios:
+                merged_meta["audios"] = verified_audios
             meta_str = json.dumps(merged_meta, ensure_ascii=False)
             cur = self._conn.execute(
                 """
@@ -944,6 +1324,18 @@ class RelayStore:
                         except OSError:
                             pass
                 self._conn.execute("DELETE FROM videos WHERE room_id = ?", (room_id,))
+                aud_rows = self._conn.execute("SELECT id FROM audios WHERE room_id = ?", (room_id,)).fetchall()
+                for ar in aud_rows:
+                    fp = room_dir / f"{ar['id']}.m4a"
+                    try:
+                        if fp.is_file():
+                            fp.unlink()
+                    except OSError:
+                        pass
+                self._conn.execute("DELETE FROM audios WHERE room_id = ?", (room_id,))
+                tts_dir = room_dir / "tts"
+                if tts_dir.is_dir():
+                    shutil.rmtree(tts_dir, ignore_errors=True)
                 cur_used = 0
                 paused = False
             else:
@@ -1439,6 +1831,49 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
             ):
                 return
 
+    def _serve_ranged_file(self, fp: Path, mime: str) -> None:
+        file_size = fp.stat().st_size
+        parsed_range = parse_byte_range(self.headers.get("Range", ""), file_size)
+        if parsed_range == "invalid":
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self._send_common_security_headers()
+            self.send_header("Content-Range", f"bytes */{file_size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parsed_range is not None:
+            start, end = parsed_range
+            length = end - start + 1
+            self.send_response(HTTPStatus.PARTIAL_CONTENT)
+            self._send_common_security_headers()
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+        else:
+            start, length = 0, file_size
+            self.send_response(HTTPStatus.OK)
+            self._send_common_security_headers()
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "private, max-age=2592000, immutable")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
+        with fp.open("rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(65536, left))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
+                left -= len(chunk)
+
     def do_GET(self) -> None:
         if not self._check_fetch_metadata():
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "cross_site_forbidden"})
@@ -1530,46 +1965,64 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
 
-            parsed_range = parse_byte_range(self.headers.get("Range", ""), file_size)
-            if parsed_range == "invalid":
-                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self._send_common_security_headers()
-                self.send_header("Content-Range", f"bytes */{file_size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+            self._serve_ranged_file(fp, mime)
+            return
+
+        # /api/tts/voices
+        if path == "/api/tts/voices":
+            voices = [
+                {"key": k, "label": v["label"], "voice": v["voice"]}
+                for k, v in TTS_VOICE_PRESETS.items()
+            ]
+            provider = os.environ.get("QINGSHUANG_IM_TTS_PROVIDER", "edge").strip().lower() or "edge"
+            self._send_json(HTTPStatus.OK, {"ok": True, "provider": provider, "voices": voices})
+            return
+
+        # /api/rooms/<room_id>/audios/<aid>/play
+        if len(parts) == 6 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "audios" and parts[5] == "play":
+            room_id, aid = parts[2], parts[4]
+            if not ROOM_ID_RE.match(room_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
                 return
-            if parsed_range is not None:
-                start, end = parsed_range
-                length = end - start + 1
-                self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                self._send_common_security_headers()
-                self.send_header("Content-Type", mime)
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                self.send_header("Cache-Control", "private, max-age=2592000, immutable")
-                self.send_header("Content-Length", str(length))
-                self.end_headers()
-            else:
-                start, length = 0, file_size
-                self.send_response(HTTPStatus.OK)
-                self._send_common_security_headers()
-                self.send_header("Content-Type", mime)
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Cache-Control", "private, max-age=2592000, immutable")
-                self.send_header("Content-Length", str(length))
-                self.end_headers()
-            with fp.open("rb") as fh:
-                fh.seek(start)
-                left = length
-                while left > 0:
-                    chunk = fh.read(min(65536, left))
-                    if not chunk:
-                        break
-                    try:
-                        self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                        return
-                    left -= len(chunk)
+            if not SessionSigner.can_access_room(principal, room_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "room_forbidden"})
+                return
+            found = self.relay.store.get_audio_file(room_id, aid)
+            if found is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "audio_not_found"})
+                return
+            fp, mime = found
+            self._serve_ranged_file(fp, mime)
+            return
+
+        # /api/rooms/<room_id>/messages/<msg_id>/tts
+        if len(parts) == 6 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "messages" and parts[5] == "tts":
+            room_id, msg_id_s = parts[2], parts[4]
+            if not ROOM_ID_RE.match(room_id):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_room_id"})
+                return
+            if not SessionSigner.can_access_room(principal, room_id):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "room_forbidden"})
+                return
+            try:
+                msg_id = int(msg_id_s)
+                if msg_id <= 0:
+                    raise ValueError
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_message_id"})
+                return
+            voice_key = qs.get("voice", [""])[0]
+            rate_key = str(principal.get("label") or self._client_ip())
+            ok_tts, status_code, payload, mime = self.relay.store.get_or_create_message_tts(
+                room_id=room_id,
+                msg_id=msg_id,
+                requested_preset=voice_key,
+                rate_key=rate_key,
+            )
+            if not ok_tts:
+                self._send_json(status_code, {"ok": False, **payload})  # type: ignore[arg-type]
+                return
+            self._serve_ranged_file(payload, mime)  # type: ignore[arg-type]
             return
 
         # /api/rooms/<room_id>/<action>
@@ -1755,6 +2208,29 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
                 return
 
+            if action == "audios":
+                try:
+                    clen = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_content_length"})
+                    return
+                if clen <= 0 or clen > DEFAULT_AUDIO_MAX_BYTES:
+                    if clen > 0:
+                        self.rfile.read(min(clen, 8192))
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "invalid_audio_size", "message": "Audio must be between 1 B and 8 MB."},
+                        extra_headers=[("Connection", "close")],
+                    )
+                    return
+                raw_audio = self.rfile.read(clen)
+                ok_aud, status_code, res = self.relay.store.save_audio(room_id=room_id, raw_bytes=raw_audio)
+                if not ok_aud:
+                    self._send_json(status_code, {"ok": False, **res})
+                    return
+                self._send_json(HTTPStatus.CREATED, {"ok": True, **res})
+                return
+
             ok, data = self._read_json_body()
             if not ok:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, **data})
@@ -1772,6 +2248,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                 force = bool(data.get("force", False))
                 att_ids = data.get("attachments") if isinstance(data.get("attachments"), list) else []
                 vid_ids = data.get("videos") if isinstance(data.get("videos"), list) else []
+                aud_ids = data.get("audios") if isinstance(data.get("audios"), list) else []
                 client_msg_id = str(data.get("client_msg_id", "")).strip()
                 ok_post, res = self.relay.store.post_message(
                     room_id=room_id,
@@ -1783,6 +2260,7 @@ class RelayRequestHandler(BaseHTTPRequestHandler):
                     force=force,
                     attachment_ids=att_ids,
                     video_ids=vid_ids,
+                    audio_ids=aud_ids,
                     client_msg_id=client_msg_id,
                 )
                 if not ok_post:

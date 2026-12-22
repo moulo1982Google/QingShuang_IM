@@ -142,11 +142,14 @@ def format_message_line(msg: dict[str, Any]) -> str:
     meta = msg.get("meta") or {}
     atts = meta.get("attachments") or []
     vids = meta.get("videos") or []
+    auds = meta.get("audios") or []
     tags: list[str] = []
     if atts:
         tags.append(f"[图片 x{len(atts)}]")
     if vids:
         tags.append(f"[视频 x{len(vids)}]")
+    if auds:
+        tags.append(f"[语音 x{len(auds)}]")
     suffix = (" " + " ".join(tags)) if tags else ""
     body = msg["content"] if msg["content"] else ""
     return f"#{msg['id']} [{msg['created_at']}] {msg['sender_name']} ({msg['sender_id']}/{msg['role']}): {body}{suffix}"

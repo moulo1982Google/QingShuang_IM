@@ -66,10 +66,18 @@
           <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
           <button id="btn-video" type="button" class="btn btn-icon" title="录制或选择 10 秒短视频（自动压缩）" aria-label="短视频">🎥</button>
           <input id="video-input" type="file" accept="video/mp4,video/quicktime,video/webm,video/*" capture="environment" hidden>
+          <button id="btn-audio" type="button" class="btn btn-icon" title="录制或选择语音条（最长 60 秒）" aria-label="语音条">🎤</button>
+          <input id="audio-input" type="file" accept="audio/*" hidden>
         </div>
         <span class="hint">Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴图片</span>
       </div>
-      <div id="pending-images" class="pending-images" hidden aria-label="待发送图片"></div>
+      <div id="rec-bar" class="rec-bar" hidden aria-live="polite">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span id="rec-timer" class="rec-timer">录音中 0:00 / 1:00</span>
+        <button id="btn-rec-stop" type="button" class="btn btn-primary">完成</button>
+        <button id="btn-rec-cancel" type="button" class="btn btn-ghost">取消</button>
+      </div>
+      <div id="pending-images" class="pending-images" hidden aria-label="待发送媒体"></div>
       <div id="mention-menu" class="mention-menu" role="listbox" aria-label="选择要艾特的成员" hidden></div>
       <div class="composer-row">
         <textarea id="msg-input" rows="2" placeholder="以相公身份发一句传音，支持直接粘贴截图（自动压缩）……" maxlength="16000"></textarea>

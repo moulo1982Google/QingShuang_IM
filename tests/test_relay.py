@@ -844,6 +844,181 @@ class RelayServerTestCase(unittest.TestCase):
         self.assertEqual(st_m, 201)
         self.assertEqual(json.loads(raw_m)["message"]["meta"]["videos"][0]["id"], vid_id)
 
+    def test_clean_text_for_tts_and_voice_assets(self) -> None:
+        cleaned = relay_server.clean_text_for_tts(
+            "**主人**看这里 [详情](https://example.com/a) ```python\nprint(1)\n``` https://foo.bar [图片 x1] `ok`"
+        )
+        self.assertIn("主人看这里 详情", cleaned)
+        self.assertNotIn("https://", cleaned)
+        self.assertNotIn("print(1)", cleaned)
+        self.assertNotIn("[图片 x1]", cleaned)
+        self.assertNotIn("`", cleaned)
+
+        long_txt = "今天天气真好。" * 100
+        truncated = relay_server.clean_text_for_tts(long_txt, max_chars=50)
+        self.assertLessEqual(len(truncated), 50)
+        self.assertTrue(truncated.endswith("。"))
+
+        self.assertEqual(relay_server.clean_text_for_tts("[图片 x2] https://a.b"), "")
+
+        st_idx, _, raw_idx = self._req("GET", "/", auth=False)
+        self.assertEqual(st_idx, 200)
+        idx_html = raw_idx.decode("utf-8")
+        self.assertIn('id="btn-audio"', idx_html)
+        self.assertIn('id="audio-input"', idx_html)
+        self.assertIn('id="rec-bar"', idx_html)
+
+        st_js, _, raw_js = self._req("GET", "/assets/app.js", auth=False)
+        self.assertEqual(st_js, 200)
+        js_text = raw_js.decode("utf-8")
+        self.assertIn("toggleTtsPlayback", js_text)
+        self.assertIn("startOrStopRecording", js_text)
+        self.assertNotIn("innerHTML", js_text)
+
+        st_css, _, raw_css = self._req("GET", "/assets/style.css", auth=False)
+        self.assertEqual(st_css, 200)
+        css_text = raw_css.decode("utf-8")
+        self.assertIn(".rec-bar[hidden]", css_text)
+        self.assertIn(".msg-tts", css_text)
+        self.assertIn(".audio-card", css_text)
+
+    def test_tts_endpoint_cache_auth_and_rate_limit(self) -> None:
+        st_v, _, raw_v = self._req("GET", "/api/tts/voices")
+        self.assertEqual(st_v, 200)
+        v_data = json.loads(raw_v)
+        self.assertTrue(v_data["ok"])
+        self.assertGreaterEqual(len(v_data["voices"]), 3)
+
+        st_m, _, raw_m = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "qingshuang-office", "sender_name": "公司青霜", "role": "agent", "content": "冬至安康，主人记得趁热吃饺子。"},
+        )
+        self.assertEqual(st_m, 201)
+        msg_id = json.loads(raw_m)["message"]["id"]
+
+        st_empty_m, _, raw_empty_m = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "https://only-url.example"},
+        )
+        self.assertEqual(st_empty_m, 201)
+        empty_msg_id = json.loads(raw_empty_m)["message"]["id"]
+
+        calls: list[tuple[str, str]] = []
+        fake_mp3 = b"ID3fake-mp3-payload-0123456789"
+
+        def fake_synth(text: str, voice: str, rate: str, pitch: str, out_mp3: Path) -> None:
+            calls.append((text, voice))
+            out_mp3.write_bytes(fake_mp3)
+
+        orig_synth = self.httpd.store._tts_synthesizer
+        self.httpd.store._tts_synthesizer = fake_synth
+        try:
+            # Empty speakable text -> 400
+            st_e, _, _ = self._req("GET", f"/api/rooms/east-wing/messages/{empty_msg_id}/tts")
+            self.assertEqual(st_e, 400)
+
+            # First synthesis -> 200, called once
+            st1, hdrs1, body1 = self._req("GET", f"/api/rooms/east-wing/messages/{msg_id}/tts")
+            self.assertEqual(st1, 200)
+            self.assertEqual(hdrs1.get("Content-Type"), "audio/mpeg")
+            self.assertEqual(body1, fake_mp3)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], "zh-CN-XiaoyiNeural")
+
+            # Second request hits disk cache -> no extra synthesis
+            st2, _, body2 = self._req(
+                "GET",
+                f"/api/rooms/east-wing/messages/{msg_id}/tts",
+                headers={"Range": "bytes=0-9"},
+            )
+            self.assertEqual(st2, 206)
+            self.assertEqual(body2, fake_mp3[:10])
+            self.assertEqual(len(calls), 1)
+
+            # Non-whitelisted voice falls back to sender default (no injection)
+            st3, _, _ = self._req("GET", f"/api/rooms/east-wing/messages/{msg_id}/tts?voice=../../bad")
+            self.assertEqual(st3, 200)
+            self.assertEqual(len(calls), 1)
+
+            # Wrong room cannot fetch east-wing message TTS
+            st_404, _, _ = self._req("GET", f"/api/rooms/main-hall/messages/{msg_id}/tts")
+            self.assertEqual(st_404, 404)
+
+            # Rate limit kicks in after TTS_RATE_LIMIT_MAX misses
+            orig_max = relay_server.TTS_RATE_LIMIT_MAX
+            try:
+                for i in range(orig_max + 2):
+                    allowed = self.httpd.store.check_tts_rate_limit("unit-rate-key")
+                    if i < orig_max:
+                        self.assertTrue(allowed)
+                    else:
+                        self.assertFalse(allowed)
+            finally:
+                relay_server.TTS_RATE_LIMIT_MAX = orig_max
+        finally:
+            self.httpd.store._tts_synthesizer = orig_synth
+
+    def test_audio_upload_transcode_range_206(self) -> None:
+        import shutil
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("ffmpeg not installed in this environment")
+        src_wav = Path(self._tmpdir.name) / "src.wav"
+        subprocess.run(
+            [
+                ffmpeg, "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-ar", "16000", "-ac", "1",
+                str(src_wav),
+            ],
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+        raw_bytes = src_wav.read_bytes()
+        req = urllib.request.Request(
+            f"{self.base_url}/api/rooms/east-wing/audios",
+            data=raw_bytes,
+            headers={"Authorization": f"Bearer {TEST_TOKEN}", "Content-Type": "audio/wav"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            self.assertEqual(resp.status, 201)
+            aud_meta = json.loads(resp.read().decode("utf-8"))["audio"]
+        aid = aud_meta["id"]
+        self.assertGreater(aud_meta["audio_bytes"], 0)
+        self.assertGreater(aud_meta["duration_sec"], 0.5)
+
+        st_r, hdrs_r, body_r = self._req(
+            "GET",
+            f"/api/rooms/east-wing/audios/{aid}/play",
+            headers={"Range": "bytes=0-15"},
+        )
+        self.assertEqual(st_r, 206)
+        self.assertEqual(len(body_r), 16)
+        self.assertTrue(hdrs_r.get("Content-Range", "").startswith("bytes 0-15/"))
+
+        st_416, _, _ = self._req(
+            "GET",
+            f"/api/rooms/east-wing/audios/{aid}/play",
+            headers={"Range": "bytes=99999999-"},
+        )
+        self.assertEqual(st_416, 416)
+
+        st_m, _, raw_m = self._req(
+            "POST",
+            "/api/rooms/east-wing/messages",
+            body={"sender_id": "master", "sender_name": "相公", "role": "master", "content": "", "audios": [aid]},
+        )
+        self.assertEqual(st_m, 201)
+        msg_obj = json.loads(raw_m)["message"]
+        self.assertEqual(msg_obj["meta"]["audios"][0]["id"], aid)
+
+        cli_line = Path(REPO_ROOT / "client" / "qsim_cli.py").read_text(encoding="utf-8")
+        self.assertIn("[语音 x", cli_line)
+
 
 if __name__ == "__main__":
     unittest.main()
