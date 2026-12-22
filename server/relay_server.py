@@ -104,7 +104,7 @@ VOLCENGINE_VOICE_PRESETS: dict[str, dict[str, str]] = {
         "resource_id": "seed-tts-2.0",
         "api": "v3",
         "speech_rate": "-5",
-        "context_text": "清润端方、从容自然的熟人交谈语气，语速适中不急不慢，吐字清晰，不要播音腔，也不要拖长黏腻。",
+        "context_text": "温柔软语、带着浅浅笑意与关心叮嘱的亲近女子，语气温润柔和、轻缓舒展，尾音微软，有真实自然的呼吸感，不要生硬端着，也不要播报腔。",
         "label": "魅力女友 · 2.0",
     },
     "chengshujiejie": {
@@ -123,7 +123,7 @@ VOLCENGINE_SENDER_VOICE_PRESETS: dict[str, str] = {
     "tushan-yue": "meilinvyou",
 }
 
-TTS_CACHE_VERSION = "v8"
+TTS_CACHE_VERSION = "v9"
 
 _TTS_CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
 _TTS_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
