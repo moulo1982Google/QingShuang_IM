@@ -11,7 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_MODEL = "gemini-helium-low"
+DEFAULT_MODEL = "gemini-helium-medium"
+DEFAULT_EFFORT = "medium"
 DEFAULT_MODE = "auto"
 DEFAULT_TITLE = "QingShuang_IM CLI"
 DEFAULT_PROMPT = "按 qingshuang-im 技能挂上 east-wing 和 main-hall 监听，并报个到。"
@@ -24,7 +25,11 @@ def build_agy_args(args: argparse.Namespace, repo_dir: Path) -> list[str]:
         cmd.append("-c")
     if args.model:
         cmd.extend(["--model", args.model])
-    if args.mode:
+    if args.effort:
+        cmd.extend(["--effort", args.effort])
+    if args.skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
+    elif args.mode:
         cmd.extend(["--mode", args.mode])
     cmd.extend(["--add-dir", str(repo_dir)])
     if not args.no_prompt:
@@ -61,10 +66,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Model slug for agy (default: {DEFAULT_MODEL})",
     )
     p.add_argument(
+        "--effort",
+        default=os.environ.get("QSIM_AGY_EFFORT", DEFAULT_EFFORT),
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        help=f"Reasoning effort for agy (default: {DEFAULT_EFFORT})",
+    )
+    p.add_argument(
         "--mode",
         default=os.environ.get("QSIM_AGY_MODE", DEFAULT_MODE),
         choices=["accept-edits", "auto", "plan"],
         help=f"Execution mode for agy (default: {DEFAULT_MODE})",
+    )
+    p.add_argument(
+        "--skip-permissions",
+        action="store_true",
+        help="Pass --dangerously-skip-permissions (trusted local sessions only)",
     )
     p.add_argument(
         "--prompt",
@@ -122,8 +138,6 @@ def main(argv: list[str] | None = None) -> int:
     if wt_bin and os.name == "nt":
         wt_cmd = [
             wt_bin,
-            "-w",
-            "0",
             "new-tab",
             "--title",
             args.title,
