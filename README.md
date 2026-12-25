@@ -47,7 +47,7 @@ python client/qsim_cli.py control set_budget --budget 0   # unlimited
 
 ### One-Click Antigravity CLI Launcher (Windows)
 
-Double-click `start-qsim-cli.cmd` (or run it from a terminal) to `cd` into this repository and launch `agy` with `gemini-helium-medium` (`--effort medium`), `--mode auto` (workspace auto permissions), and an automatic check-in prompt (uses Windows Terminal automatically when installed, otherwise falls back to the current UTF-8 console):
+Double-click `start-qsim-cli.cmd` (or run it from a terminal) to `cd` into this repository and launch `agy` with `gemini-helium-high` (`--effort high`), `--mode auto` (workspace auto permissions), and an automatic check-in prompt (uses Windows Terminal automatically when installed, otherwise falls back to the current UTF-8 console; on Linux cloud hosts, pass `--server --workdir /root/Antigravity-` to attach to the shared `agy-local-server`):
 
 ```cmd
 start-qsim-cli.cmd
